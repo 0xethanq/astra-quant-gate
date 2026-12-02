@@ -366,6 +366,11 @@ def get_effective_system_prompt(profile: Dict[str, Any] = None, context: Dict[st
     override = read_prompt_override()
     if override:
         effective = f"{effective}\n\n【管理员提示词覆盖层（同样必须遵守上述风控和 JSON 约束）】\n{override}"
+    try:
+        from astra_backend.editions import localize_prompt_example_symbols
+        effective = localize_prompt_example_symbols(effective)
+    except Exception:
+        pass
     return effective
 
 
@@ -403,7 +408,7 @@ READONLY_OUTPUT_SCHEMA = """==== 【严格 JSON 规范契约与完整输出骨�
   "macro_assessment": "30字内全市场宏观流动性与大盘走势总结",
   "position_management": [
     {
-      "instId": "BTC-USDT-SWAP",
+      "instId": "BTC_USDT",
       "action": "HOLD",
       "suggested_sl_price": 0.0,
       "suggested_tp1_price": 0.0,
@@ -415,13 +420,13 @@ READONLY_OUTPUT_SCHEMA = """==== 【严格 JSON 规范契约与完整输出骨�
   "pending_orders_management": [
     {
       "ordId": "在途挂单ID",
-      "instId": "BTC-USDT-SWAP",
+      "instId": "BTC_USDT",
       "action": "KEEP",
       "reason": "30字内维持或撤单原因"
     }
   ],
   "decisions": {
-    "BTC-USDT-SWAP": {
+    "BTC_USDT": {
       "action": "BUY_LONG",
       "confidence": 85.0,
       "leverage": 3,
@@ -434,7 +439,7 @@ READONLY_OUTPUT_SCHEMA = """==== 【严格 JSON 规范契约与完整输出骨�
       "factor_evidence": "1H MACD柱=45.2加速度+12.8，RSI=61.5，CVD=+680万U，OBI=+28.5%，VWAP上方0.44%，费率0.0036%，R:R=2.5",
       "volume_and_oi": "量能缩量企稳，主力净流入"
     },
-    "ETH-USDT-SWAP": {
+    "ETH_USDT": {
       "action": "SELL_SHORT",
       "confidence": 85.0,
       "leverage": 3,
@@ -754,7 +759,8 @@ def execute_brain_pending_cancels(pending_mgmt_list: List[Any]) -> List[Dict[str
             continue
         p_act = str(p_order.get("action", "")).upper()
         p_ord_id = str(p_order.get("ordId", ""))
-        p_inst_id = str(p_order.get("instId", ""))
+        raw_inst = str(p_order.get("instId", ""))
+        p_inst_id = canonical_position_inst_id(raw_inst) or raw_inst
         p_reason = str(p_order.get("reason", "模型指示撤销该挂单"))
         if p_act == "CANCEL" and p_ord_id and p_inst_id:
             try:
@@ -1006,6 +1012,6 @@ if __name__ == "__main__":
     res = execute_batch_ai_brain_cycle("当前无持仓")
     if res:
         print("\n--- 示例标的 AI 决策结果 ---")
-        for k in ["BTC-USDT-SWAP", "SOL-USDT-SWAP", "LINK-USDT-SWAP"]:
+        for k in ["BTC_USDT", "SOL-USDT-SWAP", "LINK-USDT-SWAP"]:
             if k in res:
                 print(f"[{k}]", json.dumps(res[k]["decision"], ensure_ascii=False))

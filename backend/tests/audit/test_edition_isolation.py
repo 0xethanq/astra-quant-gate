@@ -160,6 +160,71 @@ class StandaloneEditionIsolationTests(unittest.TestCase):
                 mv = _load_multi_venue_portfolio(100.0, 80.0, [], [])
             self.assertEqual(mv["reporting_venues"], ['gate'])
 
+    def test_prompt_schema_and_decision_alias_localization(self):
+        from scripts import ai_brain_trader as abt
+        from scripts.brain.cycle_parts import normalize_position_management
+        from scripts.brain.decisions import assemble_decision_cache
+        from scripts.trader.cycle_snapshot import venue_position_span
+
+        okx_btc = "-".join(("BTC", "USDT", "SWAP"))
+        okx_eth = "-".join(("ETH", "USDT", "SWAP"))
+        native_btc = 'BTC_USDT'
+        native_eth = 'ETH_USDT'
+        native_sol = 'SOL_USDT'
+
+        with mock.patch.dict(os.environ, {"ASTRA_EDITION": 'gate'}):
+            sys_prompt = abt.get_effective_system_prompt()
+            self.assertIn(native_btc, sys_prompt)
+            self.assertNotIn(okx_btc, sys_prompt)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                pkgs = [
+                    {"instId": native_btc, "name": "BTC", "price": 100.0, "data_quality": "valid"},
+                    {"instId": native_eth, "name": "ETH", "price": 10.0, "data_quality": "valid"},
+                    {"instId": native_sol, "name": "SOL", "price": 5.0, "data_quality": "valid"},
+                ]
+                cache = assemble_decision_cache(
+                    pkgs,
+                    {
+                        native_btc: {"action": "WAIT", "confidence": 75, "summary_reason": "native key"},
+                        okx_eth: {"action": "WAIT", "confidence": 65, "summary_reason": "okx alias key"},
+                    },
+                    set(),
+                    {},
+                    "2026-12-02 20:00:00",
+                    "macro",
+                    data_dir=tmp,
+                    max_leverage=5.0,
+                    min_leverage=2.0,
+                    safe_float=lambda v, d=0.0: float(v or d),
+                    get_system_version_tag=lambda: "v9",
+                    validate=lambda p, d, a, s: ("WAIT", "", 0.0),
+                )
+                self.assertEqual(cache[native_btc]["decision"]["decision_source"], "model")
+                self.assertEqual(cache[native_btc]["decision"]["summary_reason"], "native key")
+                self.assertEqual(cache[native_eth]["decision"]["decision_source"], "model")
+                self.assertEqual(cache[native_eth]["decision"]["summary_reason"], "okx alias key")
+                self.assertEqual(cache[native_sol]["decision"]["decision_source"], "omitted")
+
+            pos_mgmt = normalize_position_management(
+                [
+                    {"instId": native_btc, "action": "HOLD", "confidence": 80, "reason": "ok"},
+                    {"instId": okx_eth, "action": "UPDATE_SL", "suggested_sl_price": 9.5, "confidence": 85, "reason": "alias"},
+                    {"instId": "-".join(("DOGE", "USDT", "SWAP")), "action": "CLOSE_MARKET", "confidence": 90, "reason": "unknown"},
+                ],
+                {native_btc, native_eth},
+                safe_float=lambda v, d=0.0: float(v or d),
+            )
+            by_id = {row["instId"]: row for row in pos_mgmt}
+            self.assertEqual(set(by_id), {native_btc, native_eth})
+            self.assertEqual(by_id[native_btc]["reason"], "ok")
+            self.assertEqual(by_id[native_eth]["action"], "UPDATE_SL")
+            self.assertEqual(by_id[native_eth]["suggested_sl_price"], 9.5)
+
+            span = venue_position_span(okx_count=1, okx_long=1, okx_short=0, max_positions=6)
+            self.assertIn("｜" + 'gate' + " 1", span)
+            self.assertNotIn("okx", span.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

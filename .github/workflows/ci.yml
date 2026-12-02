@@ -87,6 +87,7 @@ jobs:
             tests/llm/test_llm_model_health.py \
             tests/llm/test_llm_multi_provider.py \
             tests/llm/test_llm_resilience.py \
+            tests/llm/test_prompt_base_registration.py \
             tests/llm/test_prompt_import_export.py
 
   frontend:
