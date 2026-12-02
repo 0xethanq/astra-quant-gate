@@ -48,6 +48,15 @@ class StandaloneEditionIsolationTests(unittest.TestCase):
             self.assertEqual(payload["symbol_suffix"], '_USDT')
             self.assertEqual(payload["site_url"], 'https://gate.astraquant.top')
             self.assertEqual(payload["repo_url"], 'https://github.com/0xethanq/astra-quant-gate')
+            self.assertEqual(payload["sibling_editions"], [])
+            self.assertEqual(payload["rebates_url"], f"https://tradeskill.si/rebates.html?venue=gate")
+
+            with mock.patch.dict(os.environ, {"ASTRA_SHOWCASE_SIBLINGS": "1"}):
+                showcase_payload = sys_router.system_edition()
+                self.assertEqual(len(showcase_payload["sibling_editions"]), 3)
+                self.assertTrue(
+                    any(item["venue"] == 'gate' and item["current"] for item in showcase_payload["sibling_editions"])
+                )
 
             with mock.patch.object(sys_router, "refresh_settings"):
                 refs = sys_router.referral_channels()
@@ -83,9 +92,11 @@ class StandaloneEditionIsolationTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.status_code, 400)
 
     def test_strict_promo_mode_strips_referrals_and_channels(self):
-        with mock.patch.dict(os.environ, {"ASTRA_EDITION": 'gate', "ASTRA_STRICT_PROMO_MODE": "1"}):
+        with mock.patch.dict(os.environ, {"ASTRA_EDITION": 'gate', "ASTRA_STRICT_PROMO_MODE": "1", "ASTRA_SHOWCASE_SIBLINGS": "1"}):
             payload = sys_router.system_edition()
             self.assertTrue(payload["strict_promo_mode"])
+            self.assertEqual(payload["sibling_editions"], [])
+            self.assertEqual(payload["rebates_url"], "")
             with mock.patch.object(sys_router, "refresh_settings"):
                 refs = sys_router.referral_channels()
             self.assertEqual(refs.get("channels", []), [])
