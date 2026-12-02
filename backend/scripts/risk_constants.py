@@ -1,0 +1,326 @@
+"""ASTRA 执行层风控参数 —— 单一事实源 (Single Source of Truth).
+
+交易进程启动时加载后台保存的风控配置，旧环境变量提供首次迁移的值。
+
+约定：
+- 每个参数的环境变量键以 ASTRA_ 前缀命名，默认值与历史硬编码值完全一致；
+- DEFAULTS 表同时被 astra_backend/risk_config.py（管理页 schema）引用，
+  防止 UI 默认值与执行层默认值漂移；
+- 提示词侧（ai_brain_trader 的 {{risk_budget}} 等）必须从这里取值插值，
+  保持「提示词口径 == 代码口径」。
+"""
+from __future__ import annotations
+
+import math
+import os
+import sys
+from pathlib import Path
+from typing import Mapping
+
+_THIS_DIR = Path(__file__).resolve().parent
+_PROJECT_ROOT = _THIS_DIR.parent
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+# ── 默认值表（供后台风控管理页 schema 引用，键 = 环境变量名） ────
+# 注意：必须是字面量默认值，绝不能引用上面「已按 .env 解析」的常量——
+# 否则后台进程在用户应用过套件后重启，DEFAULTS 会被 .env 污染，
+# 导致「均衡波段」套件写入用户当前值、UI「默认」提示失真。
+DEFAULTS = {
+    "ASTRA_PORTFOLIO_RISK_BUDGET_USDT": 0.0,
+    "ASTRA_MAX_TOTAL_EXPOSURE_USDT": 0.0,
+    "ASTRA_MAX_CONCURRENT_POSITIONS": 0,
+    "ASTRA_MAX_SAME_DIRECTION_POSITIONS": 4,
+    "ASTRA_MAX_MARGIN_EQUITY_RATIO": 0.20,
+    "ASTRA_SINGLE_ASSET_EQUITY_RATIO": 0.30,
+    "ASTRA_MAX_SINGLE_ASSET_MARGIN_USDT": 600.0,
+    "ASTRA_MIN_LEVERAGE": 2.0,
+    "ASTRA_MAX_LEVERAGE": 5.0,
+    "ASTRA_RISK_PER_TRADE_RATIO": 0.02,
+    "ASTRA_MAX_RISK_PER_TRADE_USDT": 0.0,
+    "ASTRA_MIN_RISK_REWARD": 2.0,
+    "ASTRA_MAX_RISK_REWARD": 3.5,
+    "ASTRA_MIN_ENTRY_CONFIDENCE": 68.0,
+    "ASTRA_STOP_LOSS_ATR_MULT": 2.0,
+    "ASTRA_MAX_DAILY_LOSS_USDT": 150.0,
+    "ASTRA_DAILY_LOSS_EQUITY_RATIO": 0.05,
+    "ASTRA_TIME_STOP_HOURS": 4.0,
+    "ASTRA_TIME_STOP_ATR_BAND": 0.15,
+    "ASTRA_STOP_COOLDOWN_MINUTES": 30,
+    "ASTRA_MAX_SCALE_IN_COUNT": 1,
+    "ASTRA_MIN_SCALE_IN_PROFIT_RATIO": 0.008,
+    "ASTRA_MIN_SCALE_IN_CONFIDENCE": 75.0,
+    "ASTRA_SCALE_OUT_ENABLED": 1,
+    "ASTRA_SCALE_OUT_RATIO": 0.35,
+    "ASTRA_SCALE_OUT_TRIGGER_ATR": 2.00,
+    "ASTRA_MAX_TAKE_PROFIT_ATR": 4.20,
+    "ASTRA_MAX_PORTFOLIO_OPEN_RISK_R": 3.0,
+    "ASTRA_COUNTER_4H_RISK_SCALE": 0.5,
+    "ASTRA_COUNTER_4H_MIN_CONFIDENCE": 80.0,
+    "ASTRA_LIMIT_ORDER_TTL_MINUTES": 90,
+    "ASTRA_LIMIT_ORDER_DRIFT_ATR": 1.2,
+    "ASTRA_MACRO_COUNTER_FILTER": 1,
+    "ASTRA_MACRO_COUNTER_MIN_CONFIDENCE": 72.0,
+    "ASTRA_MIN_STOP_LOSS_ATR_MULT": 1.35,
+    "ASTRA_AI_CLOSE_MIN_HOLD_MINUTES": 0.0,
+    "ASTRA_AI_CLOSE_EMERGENCY_CONFIDENCE": 92.0,
+    "ASTRA_SMART_MARKET_DIST_PCT": 0.0020,
+    "ASTRA_SMART_MARKET_CONFIDENCE": 82.0,
+    "ASTRA_MAX_PRICE_CROSS_PCT": 0.005,
+    "ASTRA_MAX_PRICE_FAR_PCT": 0.50,
+    "ASTRA_MAX_VENUE_PRICE_DRIFT_PCT": 0.005,
+    "ASTRA_MAX_VENUE_SPREAD_PCT": 0.003,
+    "ASTRA_MAX_ADVERSE_FUNDING_PCT": 0.0005,
+    "ASTRA_AI_CLOSE_MIN_PROFIT_R": 1.0,
+    "ASTRA_WHIPSAW_REVERSE_COOLDOWN_MINUTES": 60,
+    "ASTRA_AI_DECISION_INTERVAL_MINUTES": 0,
+    "ASTRA_TP_AMEND_MIN_STEP_ATR": 0.25,
+    "ASTRA_TP_ALLOW_ADVERSE": 0,
+    "ASTRA_SCALE_OUT_LEGS_ENABLED": 1,
+    "ASTRA_SHADOW_EVAL_ENABLED": 0,
+    "ASTRA_NEWS_FRESH_TTL_SECONDS": 900.0,
+}
+
+RISK_ENV_KEYS = tuple(DEFAULTS.keys())
+
+# ── 单一实例（审计批6）─────────────────────────────────────────────────
+# 本文件既能被 `import risk_constants`（scripts/ 在 sys.path 上，交易脚本走这条）
+# 也能被 `import scripts.risk_constants`（仓库根在 sys.path 上，后端/测试走这条）导入。
+# Python 对这两个名字会创建**两个模块对象**，各自独立读一次 .env，于是"单一事实源"
+# 名不副实：测试 `importlib.reload(risk_constants)` 之后，`scripts.risk_constants` 里
+# 仍是旧值（反向亦然），而 sizing/execution 引用的是后者。
+# 这里把自己同时登记到两个名字下：先执行者胜出，后来者直接命中 sys.modules，不再二次执行。
+for _alias in ("risk_constants", "scripts.risk_constants"):
+    sys.modules.setdefault(_alias, sys.modules[__name__])
+del _alias
+
+# 独立运行（cron/手动）时也要拿到 .env 里的最新风控配置；backend 调度路径下重复加载无害。
+try:
+    from astra_backend.config import load_dotenv as _load_dotenv
+    _load_dotenv(_PROJECT_ROOT / ".env")
+except Exception:
+    pass
+
+
+from astra_backend.trading_settings import CONTROL_KEYS, config_path, load_into_environment
+
+load_into_environment(config_path(_PROJECT_ROOT), (*RISK_ENV_KEYS, *CONTROL_KEYS))
+
+
+def trading_parameter(key: str, values: Mapping[str, str | None] | None = None) -> float | int:
+    """Read the native value, including legacy boolean encodings."""
+    env = os.environ if values is None else values
+    default = DEFAULTS[key]
+    raw = env.get(key)
+    if key == "ASTRA_SCALE_OUT_LEGS_ENABLED" and key not in env:
+        return int(str(env.get("ASTRA_SCALE_OUT_LEG_MODE") or "").strip().lower() != "off")
+    if key in {"ASTRA_MACRO_COUNTER_FILTER", "ASTRA_TP_ALLOW_ADVERSE", "ASTRA_SHADOW_EVAL_ENABLED",
+               "ASTRA_SCALE_OUT_LEGS_ENABLED"}:
+        flag = str(raw or "").strip().lower()
+        if flag in {"1", "true", "yes", "on"}:
+            return 1
+        if flag in {"0", "false", "no", "off"}:
+            return 0
+        return default
+    try:
+        number = float(raw)
+        if math.isfinite(number):
+            return int(number) if isinstance(default, int) else number
+    except (TypeError, ValueError):
+        pass
+    return default
+
+
+def _env_float(key: str, default: float) -> float:
+    try:
+        return float(os.getenv(key, "") or default)
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_int(key: str, default: int) -> int:
+    try:
+        return int(float(os.getenv(key, "") or default))
+    except (TypeError, ValueError):
+        return default
+
+
+# ── 组1 · 仓位与敞口 ──────────────────────────────────────────────
+# 最大并发持仓数。0 = 自动跟随标的池容量（历史行为 len(TARGET_INSTRUMENTS)）。
+MAX_CONCURRENT_POSITIONS_CAP = _env_int("ASTRA_MAX_CONCURRENT_POSITIONS", 0)
+# 同向持仓上限（多/空各自封顶），与提示词「同向单上限」共用同一口径。
+MAX_SAME_DIRECTION_POSITIONS = _env_int("ASTRA_MAX_SAME_DIRECTION_POSITIONS", 4)
+# 单笔下单保证金占可用余额硬顶。
+MAX_MARGIN_EQUITY_RATIO = _env_float("ASTRA_MAX_MARGIN_EQUITY_RATIO", 0.20)
+# 单标的累计占用保证金（含金字塔加仓）占可用余额比例上限。
+SINGLE_ASSET_EQUITY_RATIO = _env_float("ASTRA_SINGLE_ASSET_EQUITY_RATIO", 0.30)
+# 单标的累计保证金绝对封顶（USDT，小资金账户按上面的比例自动收紧）。
+MAX_SINGLE_ASSET_MARGIN = _env_float("ASTRA_MAX_SINGLE_ASSET_MARGIN_USDT", 600.0)
+# 单笔杠杆区间（AI 在 [下限, 上限] 内按信心自主裁决，执行层强制钳制到区间）。
+MAX_LEVERAGE = _env_float("ASTRA_MAX_LEVERAGE", 5.0)
+MIN_LEVERAGE = _env_float("ASTRA_MIN_LEVERAGE", 2.0)
+# 交叉守卫：下限只允许更保守，不允许越过上限（后台分次保存时的中间态兜底）。
+if MIN_LEVERAGE > MAX_LEVERAGE:
+    MIN_LEVERAGE = MAX_LEVERAGE
+
+# ── 组2 · 单笔风险 ────────────────────────────────────────────────
+# 单笔 1R 风险额占可用余额比例（与池内绝对值取小）。
+RISK_PER_TRADE_EQUITY_RATIO = _env_float("ASTRA_RISK_PER_TRADE_RATIO", 0.02)
+# 单笔风险额绝对封顶（USDT；0 = 不设绝对硬顶，纯按可用余额×单笔风险额占比动态推导）。
+MAX_RISK_PER_TRADE_USDT = _env_float("ASTRA_MAX_RISK_PER_TRADE_USDT", 0.0)
+# 最小盈亏比 R:R 硬底线，低于该值的报价被 order_risk 物理拦截。
+MIN_RISK_REWARD_RATIO = _env_float("ASTRA_MIN_RISK_REWARD", 2.0)
+# 最大盈亏比 R:R 上限（防把止盈画到天际线导致无法止盈，须 >= MIN_RISK_REWARD）。
+MAX_RISK_REWARD_RATIO = _env_float("ASTRA_MAX_RISK_REWARD", 3.5)
+if MAX_RISK_REWARD_RATIO < MIN_RISK_REWARD_RATIO:
+    MAX_RISK_REWARD_RATIO = MIN_RISK_REWARD_RATIO
+# 新开仓最低 AI 置信度门禁。
+MIN_ENTRY_CONFIDENCE = _env_float("ASTRA_MIN_ENTRY_CONFIDENCE", 68.0)
+
+# ── 组3 · 止损与熔断 ──────────────────────────────────────────────
+# 单笔基准止损 ATR 宽度（× 1H ATR）。
+STOP_LOSS_ATR_MULT = _env_float("ASTRA_STOP_LOSS_ATR_MULT", 2.0)
+# 单日亏损熔断绝对封顶（USDT）。
+MAX_DAILY_LOSS_USDT = _env_float("ASTRA_MAX_DAILY_LOSS_USDT", 150.0)
+# 单日亏损熔断占可用余额比例（与绝对封顶取小）。
+DAILY_LOSS_EQUITY_RATIO = _env_float("ASTRA_DAILY_LOSS_EQUITY_RATIO", 0.05)
+# 最长持仓时间（小时）：超时且波幅不足带宽的横盘仓位触发时间止损平仓。
+TIME_STOP_HOURS = _env_float("ASTRA_TIME_STOP_HOURS", 4.0)
+# 时间止损横盘判定带宽（×ATR），浮盈绝对值小于该带宽才视为无突破。
+TIME_STOP_ATR_BAND = _env_float("ASTRA_TIME_STOP_ATR_BAND", 0.15)
+# 止损出局后同标的同向冷静期（分钟）。
+STOP_COOLDOWN_MINUTES = _env_int("ASTRA_STOP_COOLDOWN_MINUTES", 30)
+
+# ── 组4 · 顺势金字塔加仓门禁 ─────────────────────────────────────
+# 单标的最大顺势加仓次数（0 = 禁止加仓）。
+MAX_SCALE_IN_COUNT = _env_int("ASTRA_MAX_SCALE_IN_COUNT", 1)
+# 允许加仓的最小底仓浮盈率（0.008 = +0.8%）。
+MIN_SCALE_IN_PROFIT_RATIO = _env_float("ASTRA_MIN_SCALE_IN_PROFIT_RATIO", 0.008)
+# 加仓必须达到的最低 AI 置信度（%）。
+MIN_SCALE_IN_CONFIDENCE = _env_float("ASTRA_MIN_SCALE_IN_CONFIDENCE", 75.0)
+
+# ── 组5 · 持仓退出与分批止盈 ─────────────────────────────────────
+# 是否启用分批平仓止盈机制（1 = 开启，0 = 关闭）。
+SCALE_OUT_ENABLED = bool(_env_int("ASTRA_SCALE_OUT_ENABLED", 1) > 0)
+# 分批平仓比例（默认 0.35 即先落袋 35%，锁定部分利润，剩余仓位博大波段）。
+# 2026-09-30 盈亏比矫正：旧默认 0.50 与下面的触发门槛组合出"赢小输大"结构。
+SCALE_OUT_RATIO = _env_float("ASTRA_SCALE_OUT_RATIO", 0.35)
+# 分批平仓触发浮盈门槛（×ATR，默认 2.00x ATR）。
+# ⚠️ 必须与止损的 ATR 倍数同量级（池内 `sl_atr_mult`：主流币 1.8、其余 2.2）——
+#    低于止损倍数意味着"首批止盈在止损之前落袋"，锁定的 R 小于 1（旧默认 1.20×ATR
+#    对 2.0×ATR 止损只锁 0.6R，用户实测当日 18 笔均盈 23.87U 对均亏 48.01U）。
+#    `tests/trading/test_risk_reward_structure.py` 是本条的常驻护栏。
+SCALE_OUT_TRIGGER_ATR = _env_float("ASTRA_SCALE_OUT_TRIGGER_ATR", 2.00)
+# 单笔最大止盈 ATR 宽度（× 1H ATR，超出此倍数的止盈单会被执行层平滑收窄钳制，防止止盈过远）。
+MAX_TAKE_PROFIT_ATR = _env_float("ASTRA_MAX_TAKE_PROFIT_ATR", 4.20)
+# 组合在途净风险上限（单位 1R）：Σ open_risk_R 超过该上限时抑制新开仓，已保本/锁利仓位计 0R。
+MAX_PORTFOLIO_OPEN_RISK_R = _env_float("ASTRA_MAX_PORTFOLIO_OPEN_RISK_R", 3.0)
+# 逆 4H 宏观方向入场的风险缩放倍数与最低置信度门槛。
+COUNTER_4H_RISK_SCALE = _env_float("ASTRA_COUNTER_4H_RISK_SCALE", 0.5)
+COUNTER_4H_MIN_CONFIDENCE = _env_float("ASTRA_COUNTER_4H_MIN_CONFIDENCE", 80.0)
+# 未成交限价单生命周期（分钟）与现价偏离 ATR 阈值（超出即自动撤单释放配额）。
+LIMIT_ORDER_TTL_MINUTES = _env_int("ASTRA_LIMIT_ORDER_TTL_MINUTES", 90)
+LIMIT_ORDER_DRIFT_ATR = _env_float("ASTRA_LIMIT_ORDER_DRIFT_ATR", 1.2)
+
+# 组合风险总预算（USDT，跨所合算的顶层总闸；0 = 不封顶）。
+# 审计⑫(2026-09-13) 注释正名：旧注释承诺「0=自动按持仓上限×单标的封顶派生」，但执行层
+# 从未实现该派生（裸 getenv，0→None→无顶）——派生公式只存在于 dashboard 的 UI 展示，
+# 属展示启发式而非引擎策略。现引擎侧 budget>0 时按 gross_exposure 跨所合算强制。
+PORTFOLIO_RISK_BUDGET_USDT = _env_float("ASTRA_PORTFOLIO_RISK_BUDGET_USDT", 0.0)
+
+# 跨所同向合并敞口上限（USDT；0 = 不限制）。
+# 审计 P2-1(2026-09-13)：该键自 US-005 起就写在 settings_store.MANAGED_KEYS（后台可写、
+# 可落 .env），但**全仓 0 个读者** —— 设了等于没设，UI 却把它当风控项。现落地为
+# 下单前判定（`scripts/trader/order_submit.py` 的入场闸门）：同向（base 相同且方向
+# 一致）已开仓名义额 + 本单名义额超过本上限即拒开（不夹取——敞口超限意味着这笔
+# 根本不该发）。
+MAX_TOTAL_EXPOSURE_USDT = _env_float("ASTRA_MAX_TOTAL_EXPOSURE_USDT", 0.0)
+
+
+def effective_max_positions(pool_size: int) -> int:
+    """并发持仓上限 = min(配置值或池容量, 池容量)；同向上限再钳制不超过总仓上限。"""
+    pool = max(int(pool_size or 0), 1)
+    cap = MAX_CONCURRENT_POSITIONS_CAP
+    total = pool if cap <= 0 else max(1, min(cap, pool))
+    same = max(1, min(MAX_SAME_DIRECTION_POSITIONS, total))
+    return total, same
+
+
+# ── 两个「绝对封顶 ∩ 权益占比」的 min() 口径（审计 P1-1，2026-09-13）──────────
+# 病灶：同一组公式曾存在三份拷贝——ai_factor_trader 本地两份、astra_backend/execution/sizing
+# 两份、而提示词构建器（ai_brain_trader）压根没做 min()，只写「权益×5% / 权益×30%」，
+# 于是模型看到单标的 1496.82U、日亏 −249.47U，引擎实际执行 600U / −150U（虚高 2.49×/1.66×），
+# 而 SYSTEM PROMPT 却要求模型"一切金额以【本周期风险预算】小节为准"。
+# 现收敛到此：引擎、执行面、提示词共用同一函数，任何一处改动全链路同步。
+def effective_daily_loss_limit(usdt_available: float = None) -> float:
+    """单日亏损熔断线 = min(绝对封顶, 可用余额 5%)，小资金账户自动收紧。"""
+    cap = MAX_DAILY_LOSS_USDT
+    if usdt_available and usdt_available > 0:
+        cap = min(cap, max(round(float(usdt_available) * DAILY_LOSS_EQUITY_RATIO, 2), 1.0))
+    return cap
+
+
+def effective_single_asset_margin(usdt_available: float = None) -> float:
+    """单标的累计保证金上限 = min(绝对封顶, 可用余额 × 比例)；0=不设绝对硬顶，纯按比例。"""
+    ratio_cap = max(round(float(usdt_available or 0.0) * SINGLE_ASSET_EQUITY_RATIO, 2), 1.0) if (usdt_available and usdt_available > 0) else 0.0
+    if MAX_SINGLE_ASSET_MARGIN and MAX_SINGLE_ASSET_MARGIN > 0:
+        return min(MAX_SINGLE_ASSET_MARGIN, ratio_cap) if ratio_cap > 0 else MAX_SINGLE_ASSET_MARGIN
+    return ratio_cap
+
+
+# ── ATR 分级波动地板（上下游统一口径：execution + factor_library + brain/packages 共用） ──
+ATR_FLOOR_RATIOS: dict[str, float] = {
+    "tier_1_bluechip": 0.005,
+    "tier_2_momentum": 0.008,
+    "tier_3_high_vol": 0.012,
+}
+
+
+def minimum_stop_loss_atr_multiplier() -> float:
+    """Runtime minimum distance for the initial protective stop."""
+    return float(trading_parameter("ASTRA_MIN_STOP_LOSS_ATR_MULT"))
+
+
+def macro_counter_filter_enabled() -> bool:
+    return bool(trading_parameter("ASTRA_MACRO_COUNTER_FILTER"))
+
+
+def macro_counter_min_confidence(values: Mapping[str, float | int] | None = None) -> float:
+    """Confidence floor for a new entry aligned with the instrument's 4H trend."""
+    if values is None:
+        confidence = trading_parameter("ASTRA_MACRO_COUNTER_MIN_CONFIDENCE")
+        entry_min, counter_min = MIN_ENTRY_CONFIDENCE, COUNTER_4H_MIN_CONFIDENCE
+    else:
+        confidence = values["ASTRA_MACRO_COUNTER_MIN_CONFIDENCE"]
+        entry_min = values["ASTRA_MIN_ENTRY_CONFIDENCE"]
+        counter_min = values["ASTRA_COUNTER_4H_MIN_CONFIDENCE"]
+    if not 0.0 <= confidence <= 100.0:
+        return counter_min
+    return max(entry_min, min(confidence, counter_min))
+
+
+def effective_atr_floor_ratio(tier: str = "") -> float:
+    """按标的波动分层返回最小 ATR/价格 比例地板（默认 0.008 = 0.80%）。"""
+    return float(ATR_FLOOR_RATIOS.get(str(tier or "").strip(), 0.008))
+
+
+def apply_atr_floor(atr_1h: float, price: float, tier: str = "", atr_15m: float = 0.0) -> float:
+    """统一执行层与主脑侧 ATR 地板：仅在已有有效正 ATR 时生效，不捏造缺失值。"""
+    raw_1h = float(atr_1h or 0.0)
+    raw_15m = float(atr_15m or 0.0)
+    px = float(price or 0.0)
+    base = max(raw_1h, raw_15m * 1.5)
+    if base <= 0:
+        return 0.0
+    if px <= 0:
+        return base
+    return max(base, px * effective_atr_floor_ratio(tier))
+
+
+def effective_risk_per_trade(pool_risk_usd: float = 0.0, usdt_available: float = None) -> float:
+    """单笔基准风险额 = min(绝对封顶, 可用余额 × 比例)；0=不设绝对硬顶，纯按比例。"""
+    ratio_cap = max(round(float(usdt_available or 0.0) * RISK_PER_TRADE_EQUITY_RATIO, 4), 0.05) if (usdt_available and usdt_available > 0) else 0.0
+    caps = [c for c in (float(pool_risk_usd or 0.0), float(MAX_RISK_PER_TRADE_USDT or 0.0)) if c > 0]
+    if ratio_cap > 0:
+        return round(min(min(caps), ratio_cap), 4) if caps else ratio_cap
+    return min(caps) if caps else 0.0

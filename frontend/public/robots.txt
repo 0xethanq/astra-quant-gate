@@ -1,0 +1,6 @@
+User-agent: *
+Allow: /admin/login$
+Disallow: /admin/
+Disallow: /api/
+
+Sitemap: https://astraquant.top/sitemap.xml
