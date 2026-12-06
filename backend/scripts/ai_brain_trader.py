@@ -50,7 +50,6 @@ import datetime
 import urllib.request
 import subprocess
 import tempfile
-import fcntl
 import functools
 from typing import Dict, Any, List, Optional, Tuple
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -198,23 +197,17 @@ def single_brain_cycle(func):
     """Prevent overlapping cron runs from overwriting the shared decision cache."""
     @functools.wraps(func)
     def wrapped(*args, **kwargs):
+        from astra_backend.file_locks import NonBlockingFileLock
         os.makedirs(DATA_DIR, exist_ok=True)
-        lock_handle = open(AI_BRAIN_LOCK_FILE, "a+", encoding="utf-8")
-        try:
-            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            lock_handle.close()
+        lock_guard = NonBlockingFileLock(AI_BRAIN_LOCK_FILE, mode=0o644)
+        if not lock_guard.try_acquire():
             print("[AI Brain Batch] Skip: another inference cycle is still running")
             return None
         try:
-            lock_handle.seek(0)
-            lock_handle.truncate()
-            lock_handle.write(str(os.getpid()))
-            lock_handle.flush()
+            lock_guard.write_text(str(os.getpid()))
             return func(*args, **kwargs)
         finally:
-            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
-            lock_handle.close()
+            lock_guard.release()
     return wrapped
 
 
@@ -796,15 +789,24 @@ def execute_batch_ai_brain_cycle(
         if isinstance(f, dict) and f.get("instId")
     }
 
+    guarded_entry = (strategy or {}).get("entry_policy") == "trend_guard_v1"
     cached_slots: List[Optional[Dict[str, Any]]] = [None] * len(TARGET_INSTRUMENTS)
     missing_items: List[Tuple[int, Dict[str, Any]]] = []
     for idx, item in enumerate(TARGET_INSTRUMENTS):
         iid = item.get("instId") if isinstance(item, dict) else None
+        prefetched = prefetched_by_id.get(str(iid)) if iid else None
         cached_pkg = build_package_from_cached_sources(
             item,
-            prefetched_factor=prefetched_by_id.get(str(iid)) if iid else None,
+            prefetched_factor=prefetched,
             snapshot_entry=snapshot_index.get(str(iid)) if iid else None,
         )
+        if cached_pkg is not None and guarded_entry:
+            # The snapshot may predate the latest 4H close. Use the full candle set from this cycle.
+            current_4h = (prefetched or {}).get("features_4h")
+            if current_4h and current_4h.get("trend_guard_4h"):
+                cached_pkg["features_4h"] = current_4h
+            else:
+                cached_pkg = None
         if cached_pkg is not None:
             cached_slots[idx] = cached_pkg
         else:
@@ -908,6 +910,25 @@ def execute_batch_ai_brain_cycle(
             current_time_str=time_str, usdt_available=usdt_available, runtime_context_out=runtime_context,
             policy_snapshot=policy_snapshot, **({"strategy": strategy} if strategy else {}),
         )
+        try:
+            from astra_backend.strategy_workbench import account_key as _wb_account_key
+            runtime_context.setdefault("account_key", _wb_account_key())
+        except Exception:
+            runtime_context.setdefault("account_key", "default")
+        try:
+            from astra_backend.editions import active_venue as _ed_active_venue
+            runtime_context.setdefault("venue", _ed_active_venue())
+        except Exception:
+            runtime_context.setdefault("venue", "okx")
+        try:
+            from scripts.okx_runtime import current_environment as _okx_cur_env
+            runtime_context.setdefault("environment", str(getattr(_okx_cur_env(), "mode", None) or "unknown"))
+        except Exception:
+            runtime_context.setdefault("environment", "unknown")
+        try:
+            runtime_context.setdefault("min_net_rr", float(MIN_RISK_REWARD_RATIO or 1.2))
+        except Exception:
+            runtime_context.setdefault("min_net_rr", 1.2)
         effective_system_prompt = get_effective_system_prompt(
             profile=pinned_profile or active_profile(), context=runtime_context,
             **({"override_text": strategy["prompt_override"]} if pinned_profile else {}),
@@ -975,7 +996,7 @@ def execute_batch_ai_brain_cycle(
         time=time,
         time_str=time_str,
         urllib=urllib,
-        **({"strategy": strategy} if strategy else {}),
+        strategy=strategy,
     )
 
 def get_latest_ai_decision(inst_id: str, max_age_seconds: int = DECISION_MAX_AGE_SECONDS) -> Optional[Dict[str, Any]]:

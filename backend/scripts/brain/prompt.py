@@ -95,7 +95,9 @@ def construct_full_market_prompt(packages: List[Dict[str, Any]], pos_summary: st
                             continue
                         _age_m = max(0, int((_now_ms - _its) / 60000))
                         _side_s = str(_it.get("side") or "")
-                        _px_s = _it.get("px") or _it.get("limit_px") or "--"
+                        _ep_obj = _it.get("entry_plan")
+                        _ep_px = _ep_obj.get("entry_price") if isinstance(_ep_obj, dict) else None
+                        _px_s = _it.get("px") or _it.get("limit_px") or (_ep_px if _ep_px not in (None, "") else "--")
                         _recent_intents_by_inst.setdefault(_iid, []).append(f"{_side_s}@{_px_s}({_age_m}m前)")
             except Exception:
                 pass
@@ -340,21 +342,35 @@ def construct_full_market_prompt(packages: List[Dict[str, Any]], pos_summary: st
                 f" · 风险基调={_pool_macro.get('macro_risk_tone', '--')}{_skew_str}"
             )
         if active_positions_detail:
-            _beta_by_inst = {
-                str(pk.get("instId") or ""): float((pk.get("macro_cross") or {}).get("btc_beta_72h") or 1.0)
-                for pk in packages
-                if isinstance(pk, dict)
-            }
+            _beta_by_inst = {}
+            for pk in packages:
+                if not isinstance(pk, dict):
+                    continue
+                _pk_id = str(pk.get("instId") or "")
+                _rs_b = (pk.get("relative_strength") or {}).get("btc_beta") if isinstance(pk.get("relative_strength"), dict) else None
+                _mc_b = (pk.get("macro_cross") or {}).get("btc_beta_72h") if isinstance(pk.get("macro_cross"), dict) else None
+                _b_val = _rs_b if _rs_b is not None else _mc_b
+                _beta_by_inst[_pk_id] = float(_b_val if _b_val is not None else 1.0)
             _net_beta_usdt = 0.0
             _tot_notional = 0.0
             for _ap in active_positions_detail:
                 try:
                     _ap_inst = str(_ap.get("instId") or "")
-                    _ap_notional = abs(float(_ap.get("notionalUsd") or 0.0))
+                    _ap_notional = abs(float(_ap.get("notionalUsd") or _ap.get("notional") or 0.0))
                     if _ap_notional <= 0:
-                        _ap_notional = abs(float(_ap.get("pos") or 0.0) * float(_ap.get("markPx") or _ap.get("avgPx") or 0.0))
-                    _ap_dir_str = str(_ap.get("posSide") or _ap.get("side") or "").lower()
-                    _ap_sign = -1.0 if ("short" in _ap_dir_str and _ap_dir_str != "net") else 1.0
+                        _ap_ct = float(_ap.get("ctVal") or _ap.get("ct_val") or 1.0) or 1.0
+                        _ap_notional = abs(
+                            float(_ap.get("pos") or _ap.get("amount") or 0.0)
+                            * _ap_ct
+                            * float(_ap.get("markPx") or _ap.get("mark_price") or _ap.get("avgPx") or _ap.get("entry_price") or 0.0)
+                        )
+                    _ap_side_s = str(_ap.get("side") or "").lower()
+                    _ap_ps_s = str(_ap.get("posSide") or "").lower()
+                    _ap_signed_raw = float(_ap.get("size_signed") if _ap.get("size_signed") is not None else (_ap.get("pos") or 0.0))
+                    if "short" in _ap_side_s or ("short" in _ap_ps_s and _ap_ps_s != "net") or _ap_signed_raw < 0:
+                        _ap_sign = -1.0
+                    else:
+                        _ap_sign = 1.0
                     _net_beta_usdt += _ap_sign * _ap_notional * _beta_by_inst.get(_ap_inst, 1.0)
                     _tot_notional += _ap_notional
                 except Exception:
@@ -366,7 +382,8 @@ def construct_full_market_prompt(packages: List[Dict[str, Any]], pos_summary: st
             _mult_path = os.path.join(_data_dir, "asset_multipliers.json") if _data_dir else ""
             if _mult_path and os.path.exists(_mult_path):
                 with open(_mult_path, "r", encoding="utf-8") as _mf:
-                    _mult_map = json.load(_mf) or {}
+                    _mult_raw = json.load(_mf) or {}
+                _mult_map = _mult_raw.get("multipliers") if isinstance(_mult_raw, dict) and isinstance(_mult_raw.get("multipliers"), dict) else _mult_raw
                 _non_unit = [
                     f"{k}:{float(v):.2f}x"
                     for k, v in _mult_map.items()
@@ -390,7 +407,29 @@ def construct_full_market_prompt(packages: List[Dict[str, Any]], pos_summary: st
 
     from scripts.evolution_shield import render_trading_memory
     # Damaged authority raises; empty authority never falls back to legacy text.
-    memory_lessons = render_trading_memory(ai_memory_md_file, ai_memory_file)
+    if not packages:
+        memory_lessons = render_trading_memory(ai_memory_md_file, ai_memory_file)
+        _final_memory = memory_lessons
+    else:
+        try:
+            _final_memory = render_trading_memory(
+                ai_memory_md_file,
+                ai_memory_file,
+                context={
+                    "symbols": [
+                        str(pk.get("instId") or pk.get("name") or "")
+                        for pk in packages
+                        if isinstance(pk, dict) and (pk.get("instId") or pk.get("name"))
+                    ],
+                    "regimes": [
+                        str(pk.get("market_regime") or "")
+                        for pk in packages
+                        if isinstance(pk, dict) and pk.get("market_regime")
+                    ],
+                },
+            )
+        except TypeError:
+            _final_memory = render_trading_memory(ai_memory_md_file, ai_memory_file)
 
     # Harvest Latest Live News & Multi-Coin Sentiment
     news_briefs = []
@@ -453,17 +492,48 @@ def construct_full_market_prompt(packages: List[Dict[str, Any]], pos_summary: st
     regime_data = None
 
     # 剥离 render_trading_memory 自带的标题行，避免与模板模块标题重复（内联以兼容 AST 隔离测试）
-    memory_body = memory_lessons.strip()
+    memory_body = _final_memory.strip()
     if memory_body.startswith("=") and "\n" in memory_body:
         _first, _rest = memory_body.split("\n", 1)
         if "【" in _first:
             memory_body = _rest.strip()
 
+    snapshot_obj: Dict[str, Any] = {}
+    snapshot_delta_text = ""
+    try:
+        try:
+            from scripts.brain.snapshot_builder import (
+                build_canonical_market_snapshot as _build_canon_snap,
+                render_snapshot_delta_section as _render_snap_delta,
+            )
+        except ImportError:
+            from brain.snapshot_builder import (
+                build_canonical_market_snapshot as _build_canon_snap,
+                render_snapshot_delta_section as _render_snap_delta,
+            )
+        snapshot_obj = _build_canon_snap(
+            packages=packages,
+            active_positions=active_positions_detail,
+            pending_orders=pending_orders_detail,
+            usdt_available=usdt_available,
+            macro_sentiment=macro_env,
+            news_briefs=news_briefs,
+            memory_lessons=memory_body,
+        )
+        snapshot_delta_text = _render_snap_delta(snapshot_obj) or ""
+    except Exception:
+        snapshot_obj = {}
+        snapshot_delta_text = ""
+
+    account_pos_block = f"【账户持仓概况】: {pos_summary}\n【当前活动在途持仓明细】:\n{active_pos_text}"
+    if snapshot_delta_text:
+        account_pos_block += f"\n\n【仓位假设漂移与数据降级告警】\n{snapshot_delta_text}"
+
     runtime_vars = {
         "decision_timestamp": f"【推演基准时间】: {now_bj_str}",
         "account_balance": f"【当前账户可用资金】: {avail_balance_str}",
         "risk_budget": risk_budget_text,
-        "account_positions": f"【账户持仓概况】: {pos_summary}\n【当前活动在途持仓明细】:\n{active_pos_text}",
+        "account_positions": account_pos_block,
         "pending_orders": f"【当前在途挂单列表】:\n{pending_orders_text}",
         "news_intelligence": f"【宏观环境基调】: {macro_env}\n【最新核心资讯要闻】:\n{news_text}",
         "trading_memory": memory_body,
@@ -486,4 +556,14 @@ def construct_full_market_prompt(packages: List[Dict[str, Any]], pos_summary: st
         runtime_context_out.update(runtime_vars)
         if policy_snapshot:
             runtime_context_out["policy_snapshot"] = policy_snapshot
+        runtime_context_out["usdt_available"] = usdt_available
+        runtime_context_out["active_positions"] = list(active_positions_detail or [])
+        runtime_context_out["pending_orders"] = list(pending_orders_detail or [])
+        runtime_context_out["macro_sentiment"] = macro_env
+        runtime_context_out["news_briefs"] = list(news_briefs or [])
+        runtime_context_out["min_leverage"] = min_leverage
+        runtime_context_out["max_leverage"] = max_leverage
+        if snapshot_obj.get("snapshot_hash"):
+            runtime_context_out["snapshot_hash"] = snapshot_obj["snapshot_hash"]
+        runtime_context_out["snapshot_delta"] = snapshot_delta_text
     return apply_module_layout(prompt, profile, "trading_user", f"{profile.get('name', '稳健')}交易用户提示词模板", context=runtime_vars)

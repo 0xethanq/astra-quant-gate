@@ -271,8 +271,13 @@ def assemble_decision_cache(
                 "summary_reason": rejection_reason or str(d_item.get("summary_reason") or d_item.get("reasoning") or "全市场矩阵综合评估中")[:120],
                 **{
                     _dk: d_item[_dk]
-                    for _dk in ("dual_engine_setup", "trail_atr_mult", "atr_4h", "veto_verdict", "veto_risk_scale",
-                                "initial_tp_plan", "initial_tp")
+                    for _dk in (
+                        "dual_engine_setup", "trail_atr_mult", "atr_4h", "veto_verdict", "veto_risk_scale",
+                        "initial_tp_plan", "initial_tp", "entry_guard",
+                        "playbook", "portfolio_rank", "risk_weight_r", "execution_style",
+                        "net_rr_after_cost", "edge_cost_multiple", "evidence_refs",
+                        "schema_version", "cycle_id",
+                    )
                     if d_item.get(_dk) is not None
                 },
                 # 显式拆分决策来源与风控拦截状态，summary_reason 保留作为兼容展示摘要
@@ -290,7 +295,10 @@ def assemble_decision_cache(
                 "vol24h": p.get("vol24h", 0.0)
             },
             "raw_funding_rate": (
-                "--" if p.get("fundingRate") in (None, "", "--", "N/A", 0, 0.0)
+                "--" if (
+                    p.get("fundingRate") in (None, "", "--", "N/A")
+                    or (p.get("fundingRate") in (0, 0.0) and not p.get("funding_rate_available"))
+                )
                 else (str(p["fundingRate"]) if str(p["fundingRate"]).endswith("%") else f"{p['fundingRate']}%")
             ),
             "raw_oi": p.get('oiUsd') or "--",
