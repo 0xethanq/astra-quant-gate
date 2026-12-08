@@ -24,6 +24,7 @@
 git clone https://github.com/0xethanq/astra-quant-gate.git
 cd astra-quant-gate
 cp backend/env.example backend/.env
+# Set a unique ASTRA_ADMIN_TOKEN before startup.
 # Configure Gate API Key/Secret (2-key auth, no passphrase needed) + LLM key in backend/.env
 docker compose up -d --build
 ```

@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import time
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
@@ -66,6 +67,16 @@ class GateAPIError(RuntimeError):
         self.status = status
 
 
+def format_gate_order_text(value: str) -> str:
+    """Keep valid IDs stable and encode other IDs deterministically for Gate."""
+    suffix = value.removeprefix("t-")
+    if re.fullmatch(r"[0-9A-Za-z_.-]{1,28}", suffix):
+        return f"t-{suffix}"
+    prefix = re.sub(r"[^0-9A-Za-z_.-]", "", suffix)[:11]
+    digest = hashlib.sha256(value.encode()).hexdigest()[:16]
+    return f"t-{prefix}-{digest}"
+
+
 def _normalize_gate_ids(payload: Any) -> Any:
     """Normalize Gate order IDs using ``id_string`` when present to avoid float64 truncation."""
     if isinstance(payload, list):
@@ -89,6 +100,29 @@ def _open_url(req: Request, timeout: float):
         opener = build_opener(ProxyHandler({"http": proxy, "https": proxy}))
         return opener.open(req, timeout=timeout)
     return urlopen(req, timeout=timeout)
+
+
+_RETRYABLE_STATUSES = (429, 500, 502, 503, 504)
+_MAX_READ_RETRIES = 2
+
+
+def _parse_retry_after(headers: Any, attempt: int) -> float:
+    default = 0.25 * (2 ** attempt)
+    if headers is None:
+        return default
+    try:
+        raw = headers.get("Retry-After") if hasattr(headers, "get") else None
+        if raw is None:
+            return default
+        return max(0.0, min(5.0, float(str(raw).strip())))
+    except (TypeError, ValueError):
+        return default
+
+
+def _retry_sleep(delay: float) -> None:
+    if os.environ.get("ASTRA_TESTING") == "1" or delay <= 0:
+        return
+    time.sleep(delay)
 
 
 class GateAdapter(BaseExchangeAdapter):
@@ -132,18 +166,26 @@ class GateAdapter(BaseExchangeAdapter):
         timeout: float = 4.0,
     ) -> Any:
         url = f"{self.base_url}{path}"
-        try:
-            resp = self.get_session().get(
-                url,
-                params=params,
-                timeout=timeout,
-                proxies=self._proxy_dict(),
-            )
-            if resp.status_code != 200:
+        for attempt in range(_MAX_READ_RETRIES + 1):
+            try:
+                resp = self.get_session().get(
+                    url,
+                    params=params,
+                    timeout=timeout,
+                    proxies=self._proxy_dict(),
+                )
+                status = getattr(resp, "status_code", None)
+                if status == 200:
+                    return resp.json()
+                if status in _RETRYABLE_STATUSES and attempt < _MAX_READ_RETRIES:
+                    _retry_sleep(_parse_retry_after(getattr(resp, "headers", None), attempt))
+                    continue
                 return None
-            return resp.json()
-        except Exception:
-            return None
+            except Exception:
+                if attempt < _MAX_READ_RETRIES:
+                    _retry_sleep(_parse_retry_after(None, attempt))
+                    continue
+                return None
 
     def _interval(self, bar: str) -> str:
         return INTERVAL_MAP.get(str(bar or "15m").strip(), str(bar or "15m").strip().lower())
@@ -433,46 +475,55 @@ class GateAdapter(BaseExchangeAdapter):
             body_text = ""
 
         method_upper = method.upper()
-        ts = str(int(time.time()))
-        headers: Dict[str, str] = {
-            "KEY": key,
-            "Timestamp": ts,
-            "SIGN": self.sign(method_upper, path, query, body_text, ts, secret),
-            "Accept": "application/json",
-        }
-        if attribute_channel and method_upper in ("POST", "PUT", "DELETE"):
-            headers.update(broker_attribution.gate_headers(selected))
-        if body_text:
-            headers["Content-Type"] = "application/json"
-
         base = str(getattr(selected, "base_url", "") or self.base_url).rstrip("/")
         url = f"{base}{path}" + (f"?{query}" if query else "")
-        req = Request(
-            url,
-            data=body_text.encode("utf-8") if body_text else None,
-            headers=headers,
-            method=method_upper,
-        )
-        try:
-            with _open_url(req, timeout=timeout) as resp:
-                raw = resp.read().decode("utf-8")
-                return _normalize_gate_ids(json.loads(raw)) if raw else None
-        except HTTPError as exc:
-            raw = ""
+        max_retries = _MAX_READ_RETRIES if method_upper == "GET" else 0
+
+        for attempt in range(max_retries + 1):
+            ts = str(int(time.time()))
+            headers: Dict[str, str] = {
+                "KEY": key,
+                "Timestamp": ts,
+                "SIGN": self.sign(method_upper, path, query, body_text, ts, secret),
+                "Accept": "application/json",
+            }
+            if attribute_channel and method_upper in ("POST", "PUT", "DELETE"):
+                headers.update(broker_attribution.gate_headers(selected))
+            if body_text:
+                headers["Content-Type"] = "application/json"
+
+            req = Request(
+                url,
+                data=body_text.encode("utf-8") if body_text else None,
+                headers=headers,
+                method=method_upper,
+            )
             try:
-                raw = exc.read().decode("utf-8")
-                payload = json.loads(raw or "{}")
-            except Exception:
-                payload = {}
-            raise GateAPIError(
-                str(payload.get("label") or exc.code),
-                str(payload.get("message") or raw[:200] or exc.reason),
-                status=exc.code,
-            ) from exc
-        except GateAPIError:
-            raise
-        except Exception as exc:
-            raise GateAPIError("network", f"{type(exc).__name__}: {exc}") from exc
+                with _open_url(req, timeout=timeout) as resp:
+                    raw = resp.read().decode("utf-8")
+                    return _normalize_gate_ids(json.loads(raw)) if raw else None
+            except HTTPError as exc:
+                if exc.code in _RETRYABLE_STATUSES and attempt < max_retries:
+                    _retry_sleep(_parse_retry_after(getattr(exc, "headers", None), attempt))
+                    continue
+                raw = ""
+                try:
+                    raw = exc.read().decode("utf-8")
+                    payload = json.loads(raw or "{}")
+                except Exception:
+                    payload = {}
+                raise GateAPIError(
+                    str(payload.get("label") or exc.code),
+                    str(payload.get("message") or raw[:200] or exc.reason),
+                    status=exc.code,
+                ) from exc
+            except GateAPIError:
+                raise
+            except Exception as exc:
+                if attempt < max_retries:
+                    _retry_sleep(_parse_retry_after(None, attempt))
+                    continue
+                raise GateAPIError("network", f"{type(exc).__name__}: {exc}") from exc
 
     # ------------------------------------------------------------------
     # Private Account & Positions
@@ -588,7 +639,7 @@ class GateAdapter(BaseExchangeAdapter):
             "contract": inst,
             "price": "0" if price is None else str(price),
             "tif": "ioc" if price is None else tif,
-            "text": text or f"t-astra{int(time.time() * 1000) % 100000000}",
+            "text": format_gate_order_text(text) if text else f"t-astra{int(time.time() * 1000) % 100000000}",
         }
         if reduce_only:
             order["reduce_only"] = True

@@ -24,6 +24,7 @@
 git clone https://github.com/0xethanq/astra-quant-gate.git
 cd astra-quant-gate
 cp backend/env.example backend/.env
+# 首次启动前设置唯一的 ASTRA_ADMIN_TOKEN。
 # 编辑 backend/.env 填入 Gate 沙盒/实盘 API Key & Secret 与大模型配置
 docker compose up -d --build
 ```

@@ -17,6 +17,15 @@ from astra_backend.sandbox.replay import PointInTimeReplayEngine
 from astra_backend.trading_settings import config_path
 from astra_backend.strategy_workbench import ROOT, get_version, resolve_strategy_model
 from scripts.factors.dual_engine import TREND_GUARD_V1, compute_4h_features
+from scripts.factors.range_repricing import (
+    CONFIRMATION_WINDOW,
+    RANGE_PLAYBOOK,
+    RANGE_WINDOW,
+    build_range_setup,
+    closed_range_bars,
+    range_pending_reason,
+    range_price_valid,
+)
 from scripts.factors.strategy_rules import evaluate_rule_pool
 from scripts.order_risk import validate_quote_geometry_and_rr
 from scripts.trader.sizing import estimate_portfolio_open_risk_r, size_for_stop_risk
@@ -440,6 +449,7 @@ def build_orders_from_v2_plan(
                     "stop_loss_price": pm_item.get("suggested_sl_price"),
                     "take_profit_price": pm_item.get("suggested_tp2_price"),
                     "tp1_px": pm_item.get("suggested_tp1_price"),
+                    "tighten_only": pm_act in {"UPDATE_SL", "UPDATE_SL_TP"},
                 })
 
     active_open_orders = [
@@ -511,6 +521,10 @@ def build_orders_from_v2_plan(
         style = str(d.get("execution_style") or "market_ioc").strip().lower()
         order_type = "post_only" if style == "post_only_maker" else ("limit" if style == "pullback_limit" else "market")
         price = p["price"]
+        range_setup = p.get("range_setup_15m") if d.get("playbook") == RANGE_PLAYBOOK else None
+        if range_setup and (base in live or not range_price_valid(range_setup, price, target=target)):
+            counts["range_entry_no_longer_valid"] += 1
+            continue
         if order_type == "market":
             exec_px = price
             if entry > 0:
@@ -541,7 +555,8 @@ def build_orders_from_v2_plan(
             counts["risk_rejected"] += 1
             continue
 
-        risk_weight_r = max(0.25, min(1.0, _sf(d.get("risk_weight_r"), 1.0)))
+        risk_floor = 0.15 if d.get("confidence_tier") else 0.25
+        risk_weight_r = max(risk_floor, min(1.0, _sf(d.get("risk_weight_r"), 1.0)))
         beta = abs(_sf((p.get("relative_strength") or {}).get("btc_beta"), 1.0))
         candidate_r = min(risk_weight_r * risk["max_initial_entry_r"], remaining_r)
         if correlated_r_by_side[side] + candidate_r * max(0.5, min(1.5, beta)) > corr_cap_r + 1e-6:
@@ -553,7 +568,7 @@ def build_orders_from_v2_plan(
             pos["margin_locked"] for b, pos in live.items() if b not in closing_bases
         )
         free_margin -= sum(
-            o["contracts"] * o.get("ct_val", 1.0) * o["price"] / risk["leverage"]
+            o["contracts"] * o.get("ct_val", 1.0) * o["price"] / max(1.0, float(o.get("leverage") or risk["leverage"]))
             for o in new_orders
         )
         spec_dict = (instrument_specs or {}).get(base)
@@ -581,6 +596,7 @@ def build_orders_from_v2_plan(
             "lwm": exec_px,
             "distance": distance,
             "entry_regime": p.get("market_regime"),
+            **({"range_setup_15m": range_setup, "range_target": target} if range_setup else {}),
         }
         order_sig: dict[str, Any] = {
             "symbol": symbol,
@@ -599,6 +615,8 @@ def build_orders_from_v2_plan(
         }
         if order_type in ("limit", "post_only"):
             order_sig["expires_at_ms"] = timestamp_ms + cadence_ms * 2
+        if range_setup:
+            order_sig["expires_at_ms"] = range_setup["confirmed_ms"] + CONFIRMATION_WINDOW * BAR_MS
         new_orders.append(order_sig)
 
     if trace_entry is not None:
@@ -633,6 +651,12 @@ def _run_version(
 
     mode = version["mode"]
     is_v2 = mode == "llm_portfolio_v2" or version.get("schema_version") == PORTFOLIO_V2_SCHEMA_VERSION
+    eff_risk_ratio = float(risk.get("risk_ratio") or request.risk_ratio)
+    effective_risk_values = {
+        "ASTRA_CONFIDENCE_TIER_SIZING_ENABLED": 0,
+        **(version.get("risk_snapshot") or {}),
+        **(version.get("risk_overrides") or {}),
+    }
     from scripts.news.events import NewsEventStore, assets_for_instruments
 
     news_store = NewsEventStore() if is_v2 and news_event_venue else None
@@ -681,6 +705,11 @@ def _run_version(
             features = compute_4h_features(history[max(0, close_idx - 100):close_idx], exclude_live_bar=False)
             price = float(minutes[symbol][row_idx][4])
             recent_15m = minutes[symbol][max(0, row_idx - 11):row_idx + 1]
+            range_fields = {}
+            if is_v2:
+                start_idx = max(0, row_idx + 1 - RANGE_WINDOW - CONFIRMATION_WINDOW)
+                range_bars = closed_range_bars(minutes[symbol][start_idx:row_idx + 1], as_of_ms=as_of)
+                range_fields["range_setup_15m"] = build_range_setup(range_bars, as_of_ms=as_of)
             macro_4h, structure_1h, market_regime = _derive_short_term_regime(features, recent_15m, price)
             oi_rows = [r for r in oi_data.get(symbol, ()) if int(r.get("ts_ms") or 0) <= as_of]
             oi_usd = float(oi_rows[-1]["oi_usd"]) if oi_rows else None
@@ -692,10 +721,11 @@ def _run_version(
                 "askPx": round(price * 1.0002, 6),
                 "features_4h": features,
                 "recent_15m": recent_15m,
+                **range_fields,
                 "precision": 8,
                 "name": canonical_base(symbol),
                 "atr_4h": features.get("atr_4h"),
-                "atr_1h": features.get("atr_4h"),
+                "atr_1h": round(float(features["atr_4h"]) * 0.5, 8) if features.get("atr_4h") is not None else None,
                 "macro_4h": macro_4h,
                 "structure_1h": structure_1h,
                 "market_regime": market_regime,
@@ -747,6 +777,18 @@ def _run_version(
             progress(step_count)
         as_of = timestamp + BAR_MS
         live = {p["base"]: p for p in adapter.positions()}
+        if is_v2:
+            row_idx = (timestamp - _ms(request.start)) // BAR_MS
+            for order in _list_open_orders(adapter):
+                base, symbol = order.get("base"), order.get("instId")
+                entry_plan = owned.get(base, {})
+                setup = entry_plan.get("range_setup_15m")
+                if setup and range_pending_reason(
+                    setup, minutes.get(symbol, ())[row_idx:row_idx + 1],
+                    target=entry_plan["range_target"], as_of_ms=as_of,
+                ):
+                    adapter.cancel_order(symbol, order_id=order["order_id"])
+                    decisions["range_pending_cancelled"] += 1
         if version.get("exit_policy") == "chandelier":
             for base, position in live.items():
                 if base not in owned or "distance" not in owned[base] or owned[base]["distance"] <= 0:
@@ -815,6 +857,7 @@ def _run_version(
                 max_leverage=max(2, int(risk["leverage"])),
                 min_net_rr=risk["min_rr"],
                 strict_v2=False,
+                risk_values=effective_risk_values,
             )
             orders = build_orders_from_v2_plan(
                 plan=norm_plan,
@@ -823,7 +866,7 @@ def _run_version(
                 live=live,
                 owned=owned,
                 risk=risk,
-                risk_ratio=request.risk_ratio,
+                risk_ratio=eff_risk_ratio,
                 cadence_ms=cadence_ms,
                 timestamp_ms=timestamp,
                 instrument_specs=specs,
@@ -879,10 +922,10 @@ def _run_version(
                               "trailingStopPx": stops.get((base, pos["side"]), pos["initial_sl_px"])}}
                 for base, pos in live.items()
             ],
-            trackers=None, equity_usdt=adapter.equity, risk_per_trade_ratio=request.risk_ratio,
+            trackers=None, equity_usdt=adapter.equity, risk_per_trade_ratio=eff_risk_ratio,
             max_risk_per_trade_usdt=risk["risk_usdt"],
         )
-        one_r = adapter.equity * request.risk_ratio
+        one_r = adapter.equity * eff_risk_ratio
         if risk["risk_usdt"] > 0:
             one_r = min(one_r, risk["risk_usdt"])
         orders = []
@@ -925,7 +968,7 @@ def _run_version(
             sizing, risk_usdt, _ = size_for_stop_risk(
                 equity_usdt=adapter.equity, entry_px=price, stop_px=stop, ct_val=ct_val, leverage=risk["leverage"],
                 step_sz=step_sz, min_sz=min_sz, max_margin_usdt=min(adapter.equity * risk["margin_ratio"], free_margin),
-                risk_per_trade_ratio=request.risk_ratio, max_risk_per_trade_usdt=risk["risk_usdt"],
+                risk_per_trade_ratio=eff_risk_ratio, max_risk_per_trade_usdt=risk["risk_usdt"],
                 risk_scale=min(scale * risk["max_initial_entry_r"], remaining_r),
             ) if free_margin > 0 else (0, 0, 0)
             if sizing <= 0:
@@ -993,6 +1036,7 @@ def _run_version(
             max_leverage=max(2, int(risk["leverage"])),
             min_net_rr=risk["min_rr"],
             strict_v2=False,
+            risk_values=effective_risk_values,
         )
         decisions["stage5_reeval_runs"] += 1
         return build_orders_from_v2_plan(
@@ -1002,7 +1046,7 @@ def _run_version(
             live=live_now,
             owned=owned,
             risk=risk,
-            risk_ratio=request.risk_ratio,
+            risk_ratio=eff_risk_ratio,
             cadence_ms=cadence_ms,
             timestamp_ms=timestamp,
             instrument_specs=specs,
@@ -1110,8 +1154,13 @@ def run_strategy_replay(
         "max_initial_entry_r": DEFAULTS["ASTRA_MAX_INITIAL_ENTRY_RISK_R"],
         **risk, "max_positions": total, "max_direction": same, "risk_ratio": request.risk_ratio,
     }
+    from astra_backend.strategy_workbench import resolve_version_risk_dict
+
     arms = []
     for index, version in enumerate(versions):
+        arm_risk, arm_risk_ratio = resolve_version_risk_dict(risk, version, universe_size=len(data[0]))
+        if arm_risk_ratio is not None:
+            arm_risk["risk_ratio"] = arm_risk_ratio
         runtime = (
             resolve_strategy_model(version)
             if (version["mode"] != "quant" and llm_call_fn is None)
@@ -1124,7 +1173,7 @@ def run_strategy_replay(
             data=data,
             warehouse=wh,
             runtime=runtime,
-            risk=risk,
+            risk=arm_risk,
             progress=lambda step: progress(index * ((end - start) // BAR_MS) + step),
             llm_call_fn=llm_call_fn,
             instrument_specs=instrument_specs,

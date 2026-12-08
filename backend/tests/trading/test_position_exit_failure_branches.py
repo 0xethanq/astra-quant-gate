@@ -17,6 +17,7 @@
 
 import time
 import unittest
+from unittest.mock import patch
 
 from scripts.trader.position_exit import manage_position_tp_and_trailing
 from scripts.trader.protection import protection_signals
@@ -148,6 +149,66 @@ class ExitFailureBranchTest(unittest.TestCase):
             f, rig._pos, trackers, "2026-09-21 12:00:00", rig.actions, **rig.kwargs())
         return ok, detail, trackers, key
 
+    def test_range_position_keeps_full_target_and_exits_after_no_progress(self):
+        rig = _Rig(entry_ts=int(time.time()) - 3601, floor=69900)
+        f = _f(price=70100)
+        key, trackers = rig.trackers(f)
+        tracker = trackers[key]
+        tracker.update(
+            scenario_exit={"playbook": "wide_range_repricing", "invalidation_price": 69500},
+            initialStopPx=69000, scale_out_tp=71200,
+        )
+        closed, detail = manage_position_tp_and_trailing(
+            f, rig._pos, trackers, "2026-09-21 12:00:00", rig.actions, **rig.kwargs(),
+        )
+        self.assertEqual((closed, detail), (True, "箱体回归时间止损"))
+        self.assertFalse(rig.protect_calls[0][1]["split_enabled"])
+        self.assertEqual(rig.synced, [])
+        self.assertNotIn(key, trackers)
+
+    def test_late_fill_attribution_restores_range_target_and_keeps_tighter_live_stop(self):
+        rig = _Rig(old_sl=69700)
+        f = _f(price=70100)
+        key, trackers = rig.trackers(f)
+        scenario = {"playbook": "wide_range_repricing", "invalidation_price": 69500}
+        plan = {
+            "strategy_version": "v2", "strategy_exit_policy": "chandelier",
+            "scenario_exit": scenario, "stop_loss": 69000, "take_profit": 72000,
+        }
+        kwargs = {**rig.kwargs(), "load_position_entry_plan": lambda *a: plan}
+        closed, _ = manage_position_tp_and_trailing(
+            f, rig._pos, trackers, "2026-09-21 12:00:00", rig.actions, **kwargs,
+        )
+        tracker = trackers[key]
+        self.assertFalse(closed)
+        self.assertEqual(tracker["scenario_exit"], scenario)
+        self.assertEqual(tracker["takeProfitPx"], 72000)
+        self.assertEqual(tracker["initialStopPx"], 69000)
+        self.assertEqual(tracker["trailingStopPx"], 69700)
+
+    def test_breakout_invalidation_retries_even_after_the_price_recovers(self):
+        now = int(time.time())
+        last_close_ms = (now // 900) * 900_000
+        rig = _Rig(entry_ts=last_close_ms // 1000 - 30, close=(False, "timeout"))
+        f = _f(price=70050, range_bars_15m=[[last_close_ms - 900_000, 70000, 70100, 69750, 69800, 1]])
+        key, trackers = rig.trackers(f)
+        trackers[key]["scenario_exit"] = {"playbook": "squeeze_breakout", "invalidation_price": 69900}
+        closed, detail = manage_position_tp_and_trailing(
+            f, rig._pos, trackers, "2026-09-21 12:00:00", rig.actions, **rig.kwargs(),
+        )
+        self.assertEqual((closed, detail), (False, "平仓失败"))
+        self.assertEqual(trackers[key]["scenario_exit_pending"], "入场结构失效")
+        self.assertEqual(rig.trades, [])
+
+        rig.close = (True, "ok")
+        f["range_bars_15m"] = []
+        closed, detail = manage_position_tp_and_trailing(
+            f, rig._pos, trackers, "2026-09-21 12:00:01", rig.actions, **rig.kwargs(),
+        )
+        self.assertEqual((closed, detail), (True, "入场结构失效"))
+        self.assertEqual(rig.cooldowns[0][-1], "入场结构失效")
+        self.assertNotIn(key, trackers)
+
     def test_hard_stop_uses_okx_mark_price_in_both_directions(self):
         for side, stop, beyond, inside in (
             ("long", 69000.0, 68900.0, 69500.0),
@@ -247,6 +308,26 @@ class ExitFailureBranchTest(unittest.TestCase):
         self.assertFalse(rig.notifies, "本路径不得再发金额通知（改由台账路径）")
         self.assertTrue(any("时间止损" in a for a in rig.actions), rig.actions)
 
+    def test_half_time_decay_uses_exchange_open_time_and_frozen_initial_risk(self):
+        now = int(time.time())
+        rig = _Rig(entry_ts=now, old_sl=69000)
+        rig._pos = _pos(cTime=str((now - 13 * HOUR) * 1000), markPx=69800)
+        f = _f(atr_1h=350)
+        key, trackers = rig.trackers(f)
+        trackers[key]["initialStopPx"] = 69000
+        def sync_stop(*args, **kwargs):
+            rig.synced.append((args, kwargs))
+            return True
+        with patch.dict("os.environ", {"ASTRA_TIME_DECAY_STOP_R": "0.5"}):
+            ok, _ = manage_position_tp_and_trailing(
+                f, rig._pos, trackers, "2026-09-21 12:00:00", rig.actions,
+                **{**rig.kwargs(), "sync_cloud_algo_stop": sync_stop},
+            )
+        self.assertFalse(ok)
+        self.assertEqual(trackers[key]["entryTs"], now - 13 * HOUR)
+        self.assertEqual(trackers[key]["trailingStopPx"], 69500)
+        self.assertEqual(rig.synced[0][0][2], 69500)
+
     def test_time_stop_close_failure_keeps_the_position(self):
         rig = self._time_stop_rig(close=(False, "交易所拒绝"))
         ok, detail, trackers, key = self._run(rig)
@@ -271,7 +352,7 @@ class ExitFailureBranchTest(unittest.TestCase):
         self.assertNotIn(key, trackers)
         self.assertEqual(len(rig.trades), 1)
         self.assertFalse(rig.notifies, "本路径不得再发金额通知（改由台账路径）")
-        self.assertTrue(rig.synced, "锁利线上移必须同步到云端 OCO")
+        self.assertFalse(rig.synced, "已触线时直接平仓，不提交触发侧错误的修改")
 
     def test_ratchet_floor_stop_close_failure_keeps_the_position(self):
         rig = self._ratchet_rig(close=(False, "交易所拒绝"))
@@ -317,9 +398,9 @@ class ExitFailureBranchTest(unittest.TestCase):
 
     # ── 244-261 / 263-320：动能回撤止盈（多空对称）与空头整条链 ─────────────
     def test_long_momentum_pullback_exit(self):
-        """峰值利润 >= 2*ATR 后从高点回撤 >= 0.75*ATR ⇒ 动能止盈（多）。"""
-        rig = _Rig(floor=69000.0, high_water=71750.0)   # 峰值 1750 = 2.5*ATR
-        ok, detail, trackers, key = self._run(rig, _f(price=71200.0))   # 回撤 550
+        """峰值利润达标后从高点回撤 >= 1.4*ATR ⇒ 动能止盈（多）。"""
+        rig = _Rig(floor=69000.0, high_water=72500.0)   # 峰值 2500 >= 3.2*ATR
+        ok, detail, trackers, key = self._run(rig, _f(price=71400.0))   # 回撤 1100 >= 1.4*ATR(980)
         self.assertTrue(ok)
         self.assertEqual(detail, "已移动止盈")
         self.assertNotIn(key, trackers, "平仓确认后要清 tracker")
@@ -327,8 +408,8 @@ class ExitFailureBranchTest(unittest.TestCase):
         self.assertFalse(rig.notifies, "本路径不得再发金额通知（改由台账路径）")
 
     def test_long_momentum_pullback_close_failure_keeps_the_position(self):
-        rig = _Rig(floor=69000.0, high_water=71750.0, close=(False, "交易所拒绝"))
-        ok, detail, trackers, key = self._run(rig, _f(price=71200.0))
+        rig = _Rig(floor=69000.0, high_water=72500.0, close=(False, "交易所拒绝"))
+        ok, detail, trackers, key = self._run(rig, _f(price=71400.0))
         self.assertFalse(ok)
         self.assertEqual(detail, "平仓失败")
         self.assertIn(key, trackers, "平仓失败 ⇒ 仓位还在 ⇒ tracker 必须保留")
@@ -342,15 +423,15 @@ class ExitFailureBranchTest(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(detail, "已阶梯锁利")
         self.assertNotIn(key, trackers)
-        self.assertTrue(rig.synced, "空头的锁利线下移必须同步云端 OCO")
-        self.assertEqual(rig.synced[0][0][1], "short", f"方向必须是 short：{rig.synced}")
+        self.assertFalse(rig.synced, "已触线时直接平仓，不提交触发侧错误的修改")
+        self.assertEqual(rig.close_calls[0][0][1], "short")
         self.assertFalse(rig.notifies)
 
     def test_short_momentum_rebound_exit(self):
-        """峰值利润 >= 2*ATR 后从低点反弹 ⇒ 动能止盈（空）。"""
+        """峰值利润达标后从低点反弹 >= 1.4*ATR ⇒ 动能止盈（空）。"""
         rig = _Rig(floor=76000.0, side="short", low_water=67500.0, old_sl=71000.0)
         rig._pos = _pos(side="short", avgPx=70000.0)
-        ok, detail, trackers, key = self._run(rig, _f(price=68100.0))   # 反弹 600
+        ok, detail, trackers, key = self._run(rig, _f(price=68600.0))   # 反弹 1100 >= 1.4*ATR(980)
         self.assertTrue(ok)
         self.assertEqual(detail, "已移动止盈")
         self.assertNotIn(key, trackers)
@@ -372,7 +453,7 @@ class ExitFailureBranchTest(unittest.TestCase):
         rig = _Rig(floor=76000.0, side="short", low_water=67500.0, old_sl=71000.0,
                    close=(False, "交易所拒绝"))
         rig._pos = _pos(side="short", avgPx=70000.0)
-        ok, detail, trackers, key = self._run(rig, _f(price=68100.0))
+        ok, detail, trackers, key = self._run(rig, _f(price=68600.0))
         self.assertFalse(ok)
         self.assertEqual(detail, "平仓失败")
         self.assertIn(key, trackers)
@@ -396,10 +477,9 @@ class ExitFailureBranchTest(unittest.TestCase):
         self.assertIn("market_regime", t, "建 tracker 时必须记录市场体制")
 
     def test_chop_regime_adaptive_time_stop(self):
-        """震荡市紧凑时间止损：持仓超过 0.625x 阈值即触发时间止损释放保证金。"""
-        # _Rig 注入 TIME_STOP_HOURS=24.0，震荡市阈值为 15.0h；持仓 16 小时在常规市（24h）不触发，但在震荡市（15h）触发
+        """震荡仓以 0.75×24h 为无进展期限。"""
         f_chop = _f(market_regime="CHOP")
-        rig = _Rig(entry_ts=int(time.time()) - int(16 * HOUR))
+        rig = _Rig(entry_ts=int(time.time()) - int(19 * HOUR))
         ok, detail, trackers, key = self._run(rig, f_chop)
         self.assertTrue(ok)
         self.assertEqual(detail, "时间止损")
@@ -416,18 +496,18 @@ class ExitFailureBranchTest(unittest.TestCase):
         self.assertIn(key, trackers)
 
     def test_chop_regime_adaptive_breakeven_trigger(self):
-        """震荡市敏捷保本：浮盈达 0.95x ATR 启动保本，低于 0.70x ATR 噪音不误推保本。"""
-        # 现价 70050，avgPx 70000，ATR 800。浮盈 0.70*ATR (560) 不应过早推保本
+        """震荡市保本门槛（1.40x ATR）：低于 1.0x ATR 噪音不误推保本，达标后回落穿保本线触发锁利退出。"""
+        # 现价 70050，avgPx 70000，ATR 800。浮盈 1.0*ATR (800) < 1.40*ATR(1120) 不应过早推保本
         f_chop_noise = _f(price=70050.0, atr=800.0, market_regime="CHOP")
         rig_noise = _Rig(floor=70210.0, stage_desc="🛡️ 保本一档(+0.3%)", old_sl=68000.0,
-                         high_water=70560.0)
+                         high_water=70800.0)
         ok_n, detail_n, _, _ = self._run(rig_noise, f_chop_noise)
         self.assertFalse(ok_n)
 
-        # high_water 达 71040 (浮盈 1.30*ATR >= 1.25*ATR) 后回落穿保本线 → 触发锁利退出
+        # high_water 达 71280 (浮盈 1.60*ATR >= 1.40*ATR) 后回落穿保本线 → 触发锁利退出
         f_chop = _f(price=70050.0, atr=800.0, market_regime="CHOP")
         rig = _Rig(floor=70210.0, stage_desc="🛡️ 保本一档(+0.3%)", old_sl=68000.0,
-                    high_water=71040.0)
+                    high_water=71280.0)
         ok, detail, trackers, key = self._run(rig, f_chop)
         self.assertTrue(ok)
         self.assertEqual(detail, "已阶梯锁利")

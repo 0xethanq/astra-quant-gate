@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue';
 import { AlertTriangle, CheckCircle2, Loader2, Save, ShieldCheck, Sparkles } from 'lucide-vue-next';
+import ConfidenceTierPreview from './ConfidenceTierPreview.vue';
 import BaseSegmented from '../../../components/base/BaseSegmented.vue';
 import BaseSwitch from '../../../components/base/BaseSwitch.vue';
 import { useApi } from '../../../composables/useApi';
@@ -23,6 +24,7 @@ const toast = useToast();
 const formValues = reactive<Record<string, number | boolean>>({});
 const confirmPhrase = ref('');
 const previewResult = ref<any>(null);
+const previewError = ref('');
 const previewing = ref(false);
 const saving = ref(false);
 const applyingSuiteId = ref('');
@@ -30,6 +32,7 @@ const switchingOrderMode = ref(false);
 const togglingScaleOut = ref(false);
 const lastSnapshotHash = ref('');
 
+let previewSequence = 0;
 let previewTimer: ReturnType<typeof setTimeout> | null = null;
 
 const riskState = computed(() => props.state?.risk || {});
@@ -54,6 +57,7 @@ const macroEntryConfidence = computed(() => (
   previewResult.value?.valid ? previewResult.value.macro_counter_entry_confidence
     : riskState.value?.macro_counter_entry_confidence
 ));
+const tierPlan = computed(() => previewResult.value?.confidence_tier_plan ?? riskState.value?.confidence_tier_plan ?? []);
 const requiresHighRiskPhrase = computed(() => Boolean(previewResult.value?.high_risk));
 const expectedPhrase = computed(() => String(previewResult.value?.high_risk_phrase || schema.value?.high_risk_phrase || 'HIGH RISK'));
 
@@ -64,8 +68,8 @@ const isPhraseInvalid = computed(() => {
 });
 
 const canSave = computed(() => {
-  if (!props.isSuperadmin || saving.value || !Object.keys(changedValues.value).length) return false;
-  if (previewResult.value && previewResult.value.valid === false) return false;
+  if (!props.isSuperadmin || saving.value || previewing.value || !Object.keys(changedValues.value).length) return false;
+  if (previewError.value || !previewResult.value || previewResult.value.valid === false) return false;
   if (requiresHighRiskPhrase.value) {
     return confirmPhrase.value.trim().toUpperCase() === expectedPhrase.value.toUpperCase();
   }
@@ -80,7 +84,11 @@ watch(
     for (const [k, v] of Object.entries(vals)) {
       formValues[k] = v as number | boolean;
     }
+    previewSequence++;
+    if (previewTimer) clearTimeout(previewTimer);
+    previewing.value = false;
     previewResult.value = null;
+    previewError.value = '';
     confirmPhrase.value = '';
   },
   { immediate: true },
@@ -106,22 +114,31 @@ function updateDisplayValue(param: any, rawInput: string) {
 
 function schedulePreview() {
   if (previewTimer) clearTimeout(previewTimer);
+  const sequence = ++previewSequence;
+  previewError.value = '';
+  previewing.value = true;
   previewTimer = setTimeout(() => {
-    void runPreview();
+    void runPreview(sequence);
   }, 260);
 }
 
-async function runPreview() {
-  previewing.value = true;
+async function runPreview(sequence: number) {
   try {
-    previewResult.value = await api('/api/v1/admin/control-plane/risk/preview', {
+    const result = await api('/api/v1/admin/control-plane/risk/preview', {
       method: 'POST',
       body: JSON.stringify({ values: changedValues.value }),
     });
-  } catch {
-    /* non-blocking preview */
+    if (sequence === previewSequence) {
+      previewResult.value = result;
+      previewError.value = '';
+    }
+  } catch (e: any) {
+    if (sequence === previewSequence) {
+      previewResult.value = null;
+      previewError.value = e?.message || t('common.networkRetry');
+    }
   } finally {
-    previewing.value = false;
+    if (sequence === previewSequence) previewing.value = false;
   }
 }
 
@@ -261,6 +278,7 @@ async function saveRisk() {
             <BaseSegmented
               :modelValue="currentOrderMode"
               :options="orderModeOptions"
+              :disabled="!isSuperadmin || switchingOrderMode"
               :label="t('admin.strategy.kpiOrderMode')"
               @update:modelValue="handleOrderModeChange"
             />
@@ -314,6 +332,8 @@ async function saveRisk() {
         <p v-if="macroEntryConfidence != null" class="st-muted">
           {{ t('admin.strategy.riskMacroEntryEffective', undefined, { value: macroEntryConfidence }) }}
         </p>
+        <ConfidenceTierPreview :tiers="tierPlan" />
+        <p v-if="previewError" role="alert" class="st-err-line">{{ previewError }}</p>
         <p v-if="previewResult?.error" role="alert" class="st-err-line">{{ previewResult.error }}</p>
         <ul v-if="(activeAudit?.issues || []).length" class="st-issue-list">
           <li v-for="iss in activeAudit.issues" :key="iss.code">

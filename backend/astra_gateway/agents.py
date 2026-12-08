@@ -4,6 +4,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from astra_backend.config import resolve_data_dir
+
 ROOT = Path(__file__).resolve().parents[1]
 
 AGENTS = (
@@ -21,13 +23,17 @@ def agent_statuses(job_runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         latest_by_job.setdefault(str(run.get("job_name")), run)
     result = []
     for agent in AGENTS:
-        output = ROOT / "data" / agent["output"] if agent["output"] else None
+        output = resolve_data_dir(ROOT) / agent["output"] if agent["output"] else None
         age = max(0, int(time.time() - output.stat().st_mtime)) if output and output.exists() else None
         run = latest_by_job.get(agent["job"], {})
         health = "healthy"
-        if run.get("status") == "failed":
+        decision_outcome = run.get("decision_outcome") or {}
+        if run.get("status") == "failed" or decision_outcome.get("status") == "failed":
             health = "degraded"
         if agent["output"] and age is None:
             health = "cold"
-        result.append({**agent, "health": health, "output_age_seconds": age, "last_run_status": run.get("status", "not-run"), "last_run_at": run.get("started_at", "")})
+        row = {**agent, "health": health, "output_age_seconds": age, "last_run_status": run.get("status", "not-run"), "last_run_at": run.get("started_at", "")}
+        if decision_outcome:
+            row["decision_outcome"] = decision_outcome
+        result.append(row)
     return result

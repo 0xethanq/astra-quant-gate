@@ -137,7 +137,7 @@ class DerivativesItemTest(unittest.TestCase):
         self.assertEqual(_score(smart_money_derivatives={"oi_price_quadrant": "LONG_BUILDUP"}), 12.0)
         self.assertEqual(_score(smart_money_derivatives={"oi_price_quadrant": "SHORT_BUILDUP"}), -12.0)
         self.assertEqual(_score(smart_money_derivatives={"oi_price_quadrant": "SHORT_COVERING"}), -6.0)
-        self.assertEqual(_score(smart_money_derivatives={"oi_price_quadrant": "LONG_LIQUIDATION"}), 6.0)
+        self.assertEqual(_score(smart_money_derivatives={"oi_price_quadrant": "LONG_LIQUIDATION"}), 0.0)
 
     def test_funding_crowding_is_faded_not_followed(self):
         self.assertEqual(_score(smart_money_derivatives={"funding_crowding": "LONG_CROWDED"}), -6.0)
@@ -188,8 +188,8 @@ class DepthItemTest(unittest.TestCase):
         ⚠️ 生产里 `depth_reliable` 与 `obi_robust_pct` 由引擎**同时写入**
         （见 `apply_microstructure_tier`），故这里两者一起给。
         """
-        for obi, want in ((25.0, 10.0), (12.0, 5.0), (0.0, 0.0),
-                          (-12.0, -5.0), (-25.0, -10.0)):
+        for obi, want in ((25.0, 3.0), (12.0, 1.5), (0.0, 0.0),
+                          (-12.0, -1.5), (-25.0, -3.0)):
             self.assertEqual(
                 _score(microstructure={"obi_pct": 0.0, "obi_robust_pct": obi,
                                        "depth_reliable": True}),
@@ -212,7 +212,7 @@ class DepthItemTest(unittest.TestCase):
         """可信盘口下优先用**多笔档**口径的 `obi_robust_pct`。"""
         self.assertEqual(
             _score(microstructure={"obi_pct": 0.0, "obi_robust_pct": 30.0,
-                                   "depth_reliable": True}), 10.0)
+                                   "depth_reliable": True}), 3.0)
 
     def test_volatility_shock_dampens_by_eight_tenths(self):
         got = _score(trend_momentum={"adx_1h": 25.0, "rsi_14": 60.0},
@@ -306,9 +306,9 @@ class SignalRecommendationTest(unittest.TestCase):
         score_composite_alpha(f_short)
         self.assertEqual(f_short["signal_recommendation"], "WAIT", "1H RSI<32 严禁地板追空")
 
-    def test_residual_24h_mean_reversion_is_symmetric(self):
-        self.assertAlmostEqual(_score(relative_strength={"residual_ret_24h_pct": -3.5}), 6.0, places=4)
-        self.assertAlmostEqual(_score(relative_strength={"residual_ret_24h_pct": 3.5}), -6.0, places=4)
+    def test_residual_24h_has_no_directional_weight(self):
+        for residual in (-3.5, 3.5):
+            self.assertEqual(_score(relative_strength={"residual_ret_24h_pct": residual}), 0.0)
 
     def test_extreme_long_crowding_blocks_only_the_long_side(self):
         """费率极端多头拥挤 ⇒ 封 `BUY_LONG`（不许顺势加码），但反拥挤的空单放行。"""

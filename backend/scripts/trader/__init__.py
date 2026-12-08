@@ -18,12 +18,19 @@
 | `close_evidence.py` | `build_close_evidence` / `append_close_evidence` / `resolve_decision_attribution` / `exit_cause_label` / `load_close_evidence` 平仓证据归档 | 调用期注入 `DATA_DIR` 派生路径 |
 | `cycle_stages.py` | `execute_portfolio` 周期阶段封装：`fetch_positions_and_reconcile` / `preflight_reconcile_and_housekeeping` / `fetch_universe_and_manage_positions` / `persist_state_and_sync_ledger` | 同名 kw-only 入参；返回 None 表示本周期中止 |
 | `entry_execution.py` | `execute_entry_scan` 入场扫描主循环 + `submitted_bracket` | 41 项同名入参 |
+| `entry_guards.py` | 4H/大盘逆势过滤、冷却期与 Phase 2B 相关性风控前置实现 | 调用期由 `entry_execution` 注入 |
+| `cycle_helpers.py` | 市场快照归档、观望诊断渲染、事件唤醒与决策节流实现 | 调用期由 `ai_factor_trader` 注入 |
+| `confidence_sizing.py` | 风控配置映射至置信度、杠杆、持仓时间与下单方式 | risk_constants |
+| `holding_health.py` | 单侧无进展、回吐和恶化指标，供机械退出、Agent 和哨兵复用 | risk_constants |
 | `position_exit.py` | `manage_position_tp_and_trailing` 持仓机械退出主流程 | 同名注入 17 项；非 OKX 只读跳过 |
+| `managed_exit_kernel.py` | `compute_managed_exit_thresholds` / `evaluate_managed_exit_step` 实盘与沙箱共用阶梯锁利/减险/动能回撤内核 | 无（支持 `ratchet_fn` 注入） |
 | `order_submit.py` | `submit_protected_limit_order` 受保护限价单提交（唯一落单入口） | 同名注入 11 项 |
 | `routing_policy.py` | 路由与预算政策域：`load_routing_mode` / `load_preferred_venue` / `portfolio_risk_budget_usdt` / `estimate_margin_usdt` / `portfolio_budget_guard` / `route_and_reserve_signal` | 调用期注入模块与配置 |
 | `venue_query.py` | `query_positions` / `venue_execution_ready` / `fetch_other_venue_positions` / `_venue_health_stamp` / `close_position_confirmed` | 同名按调用期/引用注入 |
 | `cloud_protection.py` | `_live_oco_coverage` / `ensure_cloud_position_protection` / `sync_cloud_algo_stop` 云端 OCO 与条件单同步 | 同名注入 |
 | `entry_outcomes.py` | 记录入场执行结果，核验委托、撤销与成交状态 | 只读交易所接口与本地快照 |
+| `order_execution.py` | 将交易所订单状态、累计成交与手续费归一化为追踪字段 | 无（纯转换） |
+| `scenario_exit.py` | 按策略场景识别区间或突破失效的退出条件 | 策略追踪器与已收盘 K 线 |
 | `order_lifecycle.py` | `clean_stale_open_orders` 超时挂单回收 + `reconcile_pending_orders` 重启接管对账 | 同名注入 |
 | `ledger_writer.py` | `record_trade` 成交双写台账（JSON + SQLite）+ `record_open_intent` 意图簿清理 | 同名注入 |
 | `circuit_guard.py` | `check_black_swan_sentinel` 黑天鹅哨兵 + `is_circuit_breaker_active` 开仓熔断三查 | 门面调用期注入 |

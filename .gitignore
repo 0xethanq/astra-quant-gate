@@ -193,3 +193,5 @@ backend/deploy/observability/metrics_token
 # 用户 2026-11-16 决策：Trellis 配置、spec、任务、workspace 全部本地保留。
 # .gitattributes 仅用于 journal merge=union，同样只服务本地工作区。
 /.trellis/
+
+/backend/config/

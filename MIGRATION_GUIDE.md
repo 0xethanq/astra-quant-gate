@@ -63,7 +63,7 @@ chmod +x start.sh backend/deploy/install.sh
 如果新电脑可以直接访问 GitHub：
 ```bash
 # 1. 克隆完整仓库
-git clone https://github.com/0xethanq/astra-quant-agent.git astra-quant-agent
+git clone https://github.com/0xethanq/astra-quant-gate.git astra-quant-gate
 cd astra
 chmod +x start.sh backend/deploy/install.sh
 
@@ -91,7 +91,7 @@ cp backend/env.example backend/.env
 chmod 600 backend/.env
 ```
 用编辑器打开 `backend/.env`：
-- 若仅用于本地离线开发或回测：保持 `ASTRA_OKX_ENV=demo`，暂不填入真实 Key 即可；
+- 若仅用于本地离线开发或回测：保持 `ASTRA_TRADING_ENV=sandbox`，暂不填入真实 Key 即可；
 - 若需要调用大语言模型（LLM）：配置 `LLM_API_KEY` 与对应的 `LLM_BASE_URL`；
 - 若接入实盘/模拟盘：通过管理后台 `/admin` 进行 Fernet 加密录入，或直接在 `backend/.env` 中按需配置。
 
@@ -177,7 +177,7 @@ cd ..
 - **解决办法**：若使用的是通道 B (git clone)，请在 `frontend` 目录下执行 `npm install && npm run build` 生成构建产物；若使用的是通道 A，请检查解压路径是否完整包含 `frontend/dist`。
 
 ### Q3: 后端启动提示 `NOT READY` 状态？
-- **原因**：这是正常且符合架构安全红线的现象。系统在未配置完整 OKX API Key 三元组（Key / Secret / Passphrase）时会实行“失败关闭”保护，拒绝一切交易写入；公共行情 REST 接口不受影响。
+- **原因**：这是正常且符合架构安全红线的现象。系统在未配置完整 Gate API Key 双元组（Key / Secret）时会实行“失败关闭”保护，拒绝一切交易写入；公共行情 REST 接口不受影响。
 
 ### Q4: 跨机 Git 提交报错或分支脱节？
 - **解决办法**：项目本体完整保留了 `.git/`，解压后通过 `git status` 确认处于 `main` 分支，执行 `git fetch origin` 即可随时拉取最新远端改动。

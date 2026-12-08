@@ -208,7 +208,7 @@ class ExecuteScaleOutTests(unittest.TestCase):
         self.records: list = []
 
     def _f(self, **over):
-        f = {"instId": "BTC-USDT-SWAP", "name": "BTC", "price": 102.0,
+        f = {"instId": "BTC-USDT-SWAP", "name": "BTC", "price": 102.5,
              "market_data_valid": True, "precision": 2, "ctVal": 1.0,
              "minSz": 0.1, "atr": 1.0}
         f.update(over)
@@ -238,7 +238,7 @@ class ExecuteScaleOutTests(unittest.TestCase):
         class _Rest:
             def place_order(_self, *a, **k):
                 self.order_calls.append((a, k))
-                return {"ordId": "1"}
+                return {"ordId": "1", "state": "filled", "accFillSz": "3"}
         return _Rest()
 
     def test_missing_tracker_is_reported_without_ordering(self):
@@ -277,13 +277,13 @@ class ExecuteScaleOutTests(unittest.TestCase):
         ok, detail = self._run(okx_rest=_Boom())
         self.assertFalse(ok)
         self.assertEqual(detail, "平仓提交失败")
-        self.assertTrue(any("OKX分批平仓异常" in a and "OKX 502" in a
+        self.assertTrue(any("市价平仓提交失败" in a and "OKX 502" in a
                             for a in self.actions), self.actions)
 
     def test_short_position_closes_with_buy(self):
         # 空头要"价格**低于**均价"才算浮盈（触发价在下方）；
         # 跟踪器键也跟着原始 side ⇒ 必须是 `_short`
-        self._run(f=self._f(price=98.0), pos=self._pos(side="short"),
+        self._run(f=self._f(price=97.5), pos=self._pos(side="short"),
                   trackers={"BTC-USDT-SWAP_short": {}})
         self.assertEqual(self.order_calls[0][0][1], "buy")
         self.assertEqual(self.order_calls[0][1]["pos_side"], "short")

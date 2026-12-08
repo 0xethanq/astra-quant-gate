@@ -14,16 +14,12 @@ ENV_FILE = ROOT / ".env"
 MANAGED_KEYS = {
     "ASTRA_EDITION",
     "ASTRA_TRADING_ENV",
-    "ASTRA_GATE_ENV",
-    
+        "ASTRA_GATE_ENV",
     "ASTRA_EXCHANGE_HTTP_PROXY",
-    "ASTRA_OKX_ENV",
-    "OKX_API_KEY",
-    "OKX_SECRET_KEY",
-    "OKX_PASSPHRASE",
+    "GATE_API_KEY",
+    "GATE_SECRET_KEY",
     "GATE_LIVE_API_KEY", "GATE_LIVE_SECRET_KEY",
     "GATE_SANDBOX_API_KEY", "GATE_SANDBOX_SECRET_KEY",
-    "OKX_IS_SIMULATED",
     # 同向合并敞口上限（USDT，用于入场闸门判定）
     "ASTRA_MAX_TOTAL_EXPOSURE_USDT",
     "LLM_BASE_URL",
@@ -62,11 +58,37 @@ def trading_settings_path() -> Path:
     return trading_settings.config_path(ENV_FILE.parent, use_data_dir=ENV_FILE == ROOT / ".env")
 
 
-def _save_trading_settings(updates: Mapping[str, str | None]) -> None:
-    from scripts.risk_constants import trading_parameter
+def _read_dotenv_keys(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    try:
+        resolved = path.resolve()
+        if not resolved.is_file():
+            return values
+        for line in resolved.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            key, val = stripped.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key and val != "":
+                values[key] = val
+    except OSError:
+        return {}
+    return values
 
-    initial = {key: str(trading_parameter(key)) for key in _RISK_ENV_KEYS}
-    initial.update({key: os.environ.get(key) for key in trading_settings.CONTROL_KEYS})
+
+def _save_trading_settings(updates: Mapping[str, str | None]) -> None:
+    # Only capture legacy keys that were explicitly configured in .env or os.environ;
+    # never snapshot unmodified code DEFAULTS so future strategy releases are not shadowed.
+    dotenv_vals = _read_dotenv_keys(ENV_FILE)
+    initial: dict[str, str | None] = {}
+    for key in (*_RISK_ENV_KEYS, *trading_settings.CONTROL_KEYS):
+        raw = os.environ.get(key)
+        if raw is None or raw == "":
+            raw = dotenv_vals.get(key)
+        if raw is not None and raw != "":
+            initial[key] = str(raw)
     trading_settings.save(trading_settings_path(), updates, initial)
 
 
@@ -106,7 +128,7 @@ class EnvValueError(ValueError):
 
 def sanitize_env_value(key: str, value: Any) -> str:
     """.env 是"每行一个 KEY=VALUE"的格式，值里出现换行就等于
-    追加新键（密钥页/通知页/LLM 页任一输入框都能伪造 `ASTRA_OKX_EXECUTION=1` 这类
+    追加新键（密钥页/通知页/LLM 页任一输入框都能伪造 `ASTRA_GATE_EXECUTION=1` 这类
     执行开闸键）。这里统一拒绝换行/NUL，并顺带拒绝控制字符与首尾空白污染。
     """
     text = "" if value is None else str(value)
@@ -117,28 +139,9 @@ def sanitize_env_value(key: str, value: Any) -> str:
     return text.strip()
 
 
-import errno
-
-
 def _safe_commit_file(temp_path: str, target: Path) -> None:
-    """原子替换目标文件，对 Docker bind-mount 单文件挂载点的 EBUSY 提供安全回退。"""
     os.chmod(temp_path, 0o600)
-    try:
-        os.replace(temp_path, target)
-    except OSError as exc:
-        # 当 target 是 Docker 单文件 bind-mount 挂载点时，rename 会报 EBUSY (Device or resource busy)
-        # 此时安全回退为截断覆写已有 inode，并以 fsync 保证落盘
-        if getattr(exc, "errno", None) == errno.EBUSY:
-            with open(temp_path, "r", encoding="utf-8") as src, open(target, "w", encoding="utf-8") as dst:
-                dst.write(src.read())
-                dst.flush()
-                os.fsync(dst.fileno())
-        else:
-            raise
-    try:
-        os.chmod(target, 0o600)
-    except OSError:
-        pass
+    os.replace(temp_path, target)
 
 
 def remove_env(keys: set[str] | list[str] | tuple[str, ...]) -> None:
@@ -148,30 +151,33 @@ def remove_env(keys: set[str] | list[str] | tuple[str, ...]) -> None:
         raise EnvValueError(f"非法的环境变量键名: {', '.join(invalid)}")
     trading_keys = targets & _TRADING_KEYS
     if trading_keys:
-        from scripts.risk_constants import DEFAULTS
-
-        _save_trading_settings({key: str(DEFAULTS[key]) if key in DEFAULTS else None for key in trading_keys})
-        targets -= trading_keys
+        # Truly delete overrides from trading_settings.json (and strip matching legacy
+        # lines from .env if present) so keys revert to following live code defaults.
+        trading_settings.delete_keys(trading_settings_path(), trading_keys)
+        # Still allow removing matching legacy lines from .env below if .env exists.
+        if not ENV_FILE.exists():
+            targets -= trading_keys
     if not targets:
         return
-    ENV_FILE.parent.mkdir(parents=True, exist_ok=True)
+    env_file = ENV_FILE.resolve()
+    env_file.parent.mkdir(parents=True, exist_ok=True)
     # .env 是全站配置唯一写入口，此处读-改-写必须整体持锁。
     # 基于同一份旧文本回写，后写者静默覆盖先写者；而两者都会改写本进程 os.environ，
     # 于是接口双双返回「已保存」，磁盘却只剩一份。锁文件与被保护文件同目录（flock，
     # 进程崩溃自动释放）。锁只覆盖 RMW，不覆盖 os.environ 同步（后者无 I/O）。
-    with file_lock(ENV_FILE):
-        existing = ENV_FILE.read_text(encoding="utf-8").splitlines() if ENV_FILE.exists() else []
+    with file_lock(env_file):
+        existing = env_file.read_text(encoding="utf-8").splitlines() if env_file.exists() else []
         result = []
         for line in existing:
             stripped = line.strip()
             if stripped and not stripped.startswith("#") and "=" in stripped and stripped.split("=", 1)[0].strip() in targets:
                 continue
             result.append(line)
-        fd, temp_path = tempfile.mkstemp(prefix=".astra-env-", dir=ENV_FILE.parent)
+        fd, temp_path = tempfile.mkstemp(prefix=".astra-env-", dir=env_file.parent)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write("\n".join(result).rstrip() + "\n"); handle.flush(); os.fsync(handle.fileno())
-            _safe_commit_file(temp_path, ENV_FILE)
+            _safe_commit_file(temp_path, env_file)
         finally:
             if os.path.exists(temp_path): os.unlink(temp_path)
     for key in targets: os.environ.pop(key, None)
@@ -189,11 +195,12 @@ def update_env(values: Mapping[str, str | bool | None]) -> None:
     if not updates:
         refresh_settings()
         return
-    ENV_FILE.parent.mkdir(parents=True, exist_ok=True)
+    env_file = ENV_FILE.resolve()
+    env_file.parent.mkdir(parents=True, exist_ok=True)
     # 同上，整个 RMW 持 file_lock；丢更新与「UI 显示已生效、
     # 磁盘未生效」的谎报都源于此处无锁。绝不能只锁写那一半（会退化成另一种丢更新）。
-    with file_lock(ENV_FILE):
-        existing: list[str] = ENV_FILE.read_text(encoding="utf-8").splitlines() if ENV_FILE.exists() else []
+    with file_lock(env_file):
+        existing: list[str] = env_file.read_text(encoding="utf-8").splitlines() if env_file.exists() else []
         remaining = updates.copy()
         result: list[str] = []
         for line in existing:
@@ -212,13 +219,13 @@ def update_env(values: Mapping[str, str | bool | None]) -> None:
                 result.append("")
             result.extend(f"{key}={value}" for key, value in remaining.items())
 
-        fd, temp_path = tempfile.mkstemp(prefix=".astra-env-", dir=ENV_FILE.parent)
+        fd, temp_path = tempfile.mkstemp(prefix=".astra-env-", dir=env_file.parent)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write("\n".join(result) + "\n")
                 handle.flush()
                 os.fsync(handle.fileno())
-            _safe_commit_file(temp_path, ENV_FILE)
+            _safe_commit_file(temp_path, env_file)
         finally:
             if os.path.exists(temp_path):
                 os.unlink(temp_path)

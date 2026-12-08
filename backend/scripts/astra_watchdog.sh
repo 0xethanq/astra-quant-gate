@@ -69,7 +69,7 @@ kill_stale() {  # 杀掉卡死但不再应答的旧后端与孤儿 worker
 restart_backend() {
     kill_stale "$(find_backend_pid)"
     cd "$ROOT" || return 1
-    setsid "$PY" -m uvicorn astra_backend.app:app --host 0.0.0.0 --port 8080 --timeout-keep-alive 75 --backlog 2048 \
+    setsid "$PY" -m uvicorn astra_backend.app:app --host 0.0.0.0 --port 8080 --no-proxy-headers --timeout-keep-alive 75 --backlog 2048 \
         < /dev/null >> "$ROOT/logs/astra_backend.log" 2>&1 &
     sleep 5
     local np; np="$(find_backend_pid)"
@@ -153,6 +153,15 @@ trap shutdown TERM INT
 
 log "看门狗启动 (模式=$MODE, PY=$PY, 探测间隔 30s, 连续 2 次失败触发拉起)"
 FAILS=0
+if [ ! -f "$PAUSE" ]; then
+    if [ "$MODE" = "gateway" ] && [ -z "$(find_worker_pid)" ]; then
+        log "冷启动：立即拉起网关 worker"
+        restart_gateway
+    elif [ "$MODE" != "gateway" ] && [ -z "$(find_backend_pid)" ]; then
+        log "冷启动：立即拉起后端"
+        restart_backend
+    fi
+fi
 while true; do
     if [ -f "$PAUSE" ]; then
         FAILS=0

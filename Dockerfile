@@ -65,13 +65,19 @@ COPY --from=frontend-builder /build/dist /app/frontend/dist
 COPY backend/astra_backend/ /app/backend/astra_backend/
 COPY backend/astra_gateway/ /app/backend/astra_gateway/
 COPY backend/scripts/ /app/backend/scripts/
-COPY backend/deploy/ /app/backend/deploy/
+COPY backend/deploy/docker-entrypoint.sh /app/backend/deploy/
 COPY backend/docs/ /app/backend/docs/
 COPY backend/env.example /app/backend/env.example
 COPY backend/data/prompt_library.json /app/backend/data/prompt_library.json
+# Mirror the shipped prompt baseline outside the bind-mounted /app/backend/data
+# volume so deploying a new image is never shadowed by a stale host file.
+COPY backend/data/prompt_library.json /app/backend/astra_backend/defaults/prompt_library.json
 
-# 预先创建持久化数据目录
-RUN mkdir -p /app/backend/data /app/backend/logs /app/backend/backups
+# Create non-root runtime user and pre-create writable directories
+RUN groupadd -g 10001 astra && \
+    useradd -u 10001 -g astra -m -s /bin/bash astra && \
+    mkdir -p /app/backend/data /app/backend/logs /app/backend/backups && \
+    chown -R astra:astra /app/backend/data /app/backend/logs /app/backend/backups /app/frontend/dist
 
 # 入口脚本赋予可执行权限
 RUN chmod +x /app/backend/deploy/docker-entrypoint.sh

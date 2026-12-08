@@ -33,10 +33,7 @@ from scripts.factors.defaults import build_default_factors
 from scripts.factors.scoring import score_composite_alpha
 from scripts.factors.candles_15m import compute_15m_indicators, mark_15m_missing
 from scripts.factors import okx_quant_factors as qf
-try:
-    from scripts.factors.regime import classify_market_regime, compute_pool_macro_overlay
-except ImportError:
-    from factors.regime import classify_market_regime, compute_pool_macro_overlay
+from scripts.factors.regime import classify_market_regime, compute_pool_macro_overlay
 from concurrent.futures import ThreadPoolExecutor
 
 _BJ = timezone(timedelta(hours=8))
@@ -49,8 +46,8 @@ WORKSPACE_DIR = str(_PROJECT_ROOT)
 DATA_DIR = os.environ.get("ASTRA_DATA_DIR") or os.path.join(WORKSPACE_DIR, "data")
 FACTOR_LIB_CACHE_FILE = os.path.join(DATA_DIR, "factor_library_snapshot.json")
 
-from instrument_pool import load_instruments
-from market_data_service import fetch_orderbook_depth, fetch_indicators_batch, fetch_ticker, fetch_tickers_bulk, fetch_funding_rate, fetch_candles
+from scripts.instrument_pool import load_instruments
+from scripts.market_data_service import fetch_orderbook_depth, fetch_indicators_batch, fetch_ticker, fetch_tickers_bulk, fetch_funding_rate, fetch_candles
 
 _ORIG_FETCH_INDICATORS_BATCH = fetch_indicators_batch
 TARGET_INSTRUMENTS = load_instruments()
@@ -169,8 +166,8 @@ def compute_instrument_factors(
                 except ImportError:
                     from risk_constants import apply_atr_floor as _apply_atr_floor
                 atr_1h = _apply_atr_floor(atr_1h_raw, factors["price"], str(item.get("tier") or ""))
-                factors["volatility_channel"]["atr_1h_raw"] = round(atr_1h_raw, 4)
-                factors["volatility_channel"]["atr_1h"] = round(atr_1h, 4)
+                factors["volatility_channel"]["atr_1h_raw"] = round(atr_1h_raw, 8)
+                factors["volatility_channel"]["atr_1h"] = round(atr_1h, 8)
                 if factors["price"] > 0:
                     factors["volatility_channel"]["atr_1h_pct"] = round(atr_1h / factors["price"] * 100, 2)
         else:
@@ -232,6 +229,7 @@ def compute_instrument_factors(
                     "donchian_low_60_4h",
                     "tp_resistance_4h",
                     "tp_support_4h",
+                    "trend_guard_4h",
                 ):
                     if _f4h.get(_tk) is not None:
                         factors["trend_momentum"][_tk] = _f4h[_tk]
@@ -352,7 +350,7 @@ def compute_instrument_factors(
                 options_block = qf.fetch_option_snapshot(f"{ccy}-USD", ccy) or None
                 basis_block = qf.fetch_quarterly_basis_inputs(ccy) or None
                 loan_block = qf.fetch_loan_rate_snapshot() or None
-        price_chg_1h_pct = 0.0
+        price_chg_1h_pct = None
         if len(closes_1h) >= 2 and closes_1h[-2] > 0:
             price_chg_1h_pct = (closes_1h[-1] - closes_1h[-2]) / closes_1h[-2] * 100.0
         qf.apply_derivatives_tier(

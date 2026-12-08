@@ -1,5 +1,6 @@
 """System health, audit, overview, logs, and configuration routes."""
 from __future__ import annotations
+import hmac
 import os
 import platform
 import subprocess
@@ -19,7 +20,8 @@ from astra_backend.account_baseline import load_account_baseline, update_initial
 from astra_backend.audit import recent as recent_audit, record as audit_record
 from astra_backend.dependencies import (
     ROOT, REPO_ROOT, DATA_DIR, SCRIPTS_DIR, STARTED_AT,
-    app_attr, admin_auth, require_admin_header, require_superadmin, read_json, script_state,
+    app_attr, admin_auth, require_admin_header, require_superadmin, read_json,
+    resolve_backend_log_name, script_state,
 )
 from astra_backend.deployment_updates import clear_docker_update_cache, docker_update_status
 from astra_backend.schemas import AdminConfigUpdate, UpdateRequest, SystemSetupRequest
@@ -37,8 +39,6 @@ router = APIRouter(tags=["system"])
 
 ADMIN_LOG_SOURCES = {
     "trader": "ai_factor_trader.log",
-    # astra_backend.log 从无写入方（uvicorn 直起写 uvicorn.log，
-    # start.sh/systemd 亦然）——DecisionsPage「后台」页签因此永远空。指向真实文件。
     "backend": "uvicorn.log",
     "scheduler": "astra_gateway.log",
     "gateway": "astra_gateway.log",
@@ -145,7 +145,7 @@ def runtime_overview() -> dict[str, Any]:
         "trackers": len(positions_payload) if isinstance(positions_payload, dict) else 0,
         "logs": {
             "trader": log_tail("ai_factor_trader.log", 18),
-            "backend": log_tail("astra_backend.log", 18),
+            "backend": log_tail(resolve_backend_log_name(ROOT / "logs"), 18),
             "scheduler": log_tail("astra_scheduler.log", 18),
         },
         "audit": recent_audit(20),
@@ -270,24 +270,17 @@ def admin_metrics(
     format: str = "prometheus",
     x_astra_admin_token: str | None = Header(default=None),
     x_astra_session: str | None = Header(default=None, alias="X-Astra-Session"),
+    authorization: str | None = Header(default=None),
 ):
-    """机构级指标：Prometheus 文本 exposition（`?format=json` 给结构化快照）。
-
-    ⚠️ **必须管理员鉴权**：指标里含账户规模、风控阈值与场所状态，属控制面数据。
-    抓取器（Prometheus/Grafana Agent）请在 Header 里带 `X-Astra-Admin-Token`
-    （或已登录的 `X-Astra-Session`）：
-
-    ```yaml
-    scrape_configs:
-      - job_name: astra
-        metrics_path: /api/v1/admin/metrics
-        static_configs: [{targets: ["127.0.0.1:8080"]}]
-        authorization: {credentials: "<admin token>"}
-    ```
-
-    fail-soft：某个数据源读不到时不会 500，而是发 `astra_metrics_source_ok{source="…"} 0`。
-    """
-    require_admin_header(x_astra_admin_token, x_astra_session)
+    """Expose metrics to an administrator session or a dedicated scrape credential."""
+    if isinstance(authorization, str):
+        scheme, _, token = authorization.partition(" ")
+        expected = os.getenv("ASTRA_METRICS_TOKEN", "")
+        if (scheme.lower() != "bearer" or not expected
+                or not hmac.compare_digest(token.encode(), expected.encode())):
+            raise HTTPException(status_code=401, detail="Metrics bearer token is invalid")
+    else:
+        require_admin_header(x_astra_admin_token, x_astra_session)
     from astra_backend import metrics as metrics_mod
     snapshot = metrics_mod.build_snapshot()
     if str(format or "").strip().lower() == "json":
@@ -346,9 +339,9 @@ def admin_runtime(x_astra_admin_token: str | None = Header(default=None), x_astr
 def admin_logs(source: str = "trader", lines: int = 100, x_astra_admin_token: str | None = Header(default=None)) -> dict[str, Any]:
     refresh_settings()
     require_admin_header(x_astra_admin_token)
-    filename = ADMIN_LOG_SOURCES.get(source)
-    if not filename:
+    if source not in ADMIN_LOG_SOURCES:
         raise HTTPException(status_code=400, detail=f"日志来源仅支持：{', '.join(ADMIN_LOG_SOURCES)}")
+    filename = resolve_backend_log_name(ROOT / "logs") if source == "backend" else ADMIN_LOG_SOURCES[source]
     return {"source": source, "file": filename, "content": log_tail(filename, lines)}
 
 

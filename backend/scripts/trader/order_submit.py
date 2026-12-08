@@ -4,8 +4,16 @@ from __future__ import annotations
 import hashlib
 import inspect
 import os
+import time
 import urllib.error
 from typing import Any, Dict, Optional, Tuple
+
+from astra_backend.execution.cooldowns import recent_reentry_stops
+from astra_backend.math_utils import safe_float
+from scripts.brain.entry_watches import watch_price_ok
+from scripts.factors.range_repricing import RANGE_PLAYBOOK, range_bracket_reason, range_price_valid, range_setup_fresh
+from scripts.trader.order_execution import order_execution_fields
+from scripts.trader.scenario_exit import breakout_boundary_valid
 
 
 def make_client_order_id(
@@ -35,12 +43,19 @@ def _accepts_kwarg(fn: Any, kw: str) -> bool:
 
 
 def _is_ambiguous_transport_error(exc: Exception) -> bool:
-    if isinstance(exc, urllib.error.HTTPError):
-        return exc.code in {500, 502, 503, 504}
-    if isinstance(exc, (TimeoutError, ConnectionError, urllib.error.URLError)):
-        return True
-    if getattr(exc, "status", 0) in {502, 503, 504} or str(getattr(exc, "code", "")) in {"-1006", "-1007"}:
-        return True
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, urllib.error.HTTPError):
+            return cur.code in {500, 502, 503, 504}
+        if isinstance(cur, (TimeoutError, ConnectionError, urllib.error.URLError)):
+            return True
+        if getattr(cur, "status", 0) in {500, 502, 503, 504}:
+            return True
+        if str(getattr(cur, "code", "")).lower() in {"network", "-1006", "-1007"}:
+            return True
+        cur = cur.__cause__ or cur.__context__
     msg = str(exc or "").lower()
     if any(tok in msg for tok in ("scode", "invalid", "insufficient", "400 ", "510")):
         return False
@@ -48,7 +63,10 @@ def _is_ambiguous_transport_error(exc: Exception) -> bool:
         tok in msg
         for tok in (
             "timeout", "timed out", "connection reset", "remote end closed",
+            "remotedisconnected", "incompleteread", "ssleoferror",
+            "brokenpipeerror", "broken pipe", "connectionabortederror",
             "-1006", "-1007", "http 500", "http 502", "http 503", "http 504",
+            "http error 500", "http error 502", "http error 503", "http error 504",
             "502 bad gateway", "503 service", "504 gateway",
         )
     )
@@ -77,11 +95,12 @@ def _shared_venue_entry_gate(*, venue: str, asset: str, action: str,
         return False, f"入场闸门不可用（fail-closed 拒单）: {exc}"
 
     env_name = str(getattr(current_environment(), "mode", "") or "") or None
-    ad = None
     try:
         ad = get_adapter(target, environment=env_name)
     except Exception as exc:
-        print(f"[入场闸门] warn {target.upper()} 适配器不可用，跳过持仓/模式探针: {exc}")
+        return False, f"入场闸门适配器不可用（fail-closed 拒单）: {exc}"
+    if ad is None:
+        return False, f"入场闸门适配器不可用（fail-closed 拒单）: {target}"
 
     caps = getattr(ad, "capabilities", None)
     declared = tuple(getattr(caps, "position_modes", ()) or ())
@@ -162,7 +181,8 @@ def submit_protected_limit_order(inst_id: str, side: str, pos_side: str, size: f
     okx_rest,
     quantize_size,
     venue_registry,
-    confirm_filled_protection=None) -> Tuple[bool, str]:
+    confirm_filled_protection=None,
+    stop_cooldown_file=None) -> Tuple[bool, str]:
     """Submit a protected limit order; acceptance is not treated as a fill.
 
     venue_ctx carries the routing/budget reservation context when called from AI signal
@@ -172,6 +192,11 @@ def submit_protected_limit_order(inst_id: str, side: str, pos_side: str, size: f
     env = current_environment()
     range_plan = venue_ctx.get("demo_range_plan") if isinstance(venue_ctx, dict) else None
     initial_tp_plan = venue_ctx.get("initial_tp_plan") if isinstance(venue_ctx, dict) else None
+    ctx = venue_ctx if isinstance(venue_ctx, dict) else {}
+    is_v2_range = ctx.get("playbook") == RANGE_PLAYBOOK and ctx.get("schema_version") == "llm_portfolio_v2"
+    range_setup = (ctx.get("entry_plan") or {}).get("range_setup_15m") if is_v2_range else None
+    if is_v2_range and not range_setup:
+        return False, "range_missing_closed_rejection"
     if range_plan and (not env.simulated or env.mode != "demo"):
         return False, "震荡区间边缘策略仅允许在模拟盘执行"
     _reservation = None
@@ -307,6 +332,13 @@ def submit_protected_limit_order(inst_id: str, side: str, pos_side: str, size: f
                 or side == "sell" and not (0 < _exec_bid <= _exec_ask and _anchor_last < range_plan["anchor"] and price > _exec_bid)):
             release_signal_reservation(_reservation, "震荡入场价格边界失效")
             return False, "震荡限价单已穿过失效位置或可能立即吃单"
+    if is_v2_range:
+        if not _exec_tick_used or not 0 < _exec_bid <= _exec_ask:
+            release_signal_reservation(_reservation, "震荡入场缺少执行盘口")
+            return False, "range_execution_quote_unavailable"
+        if not range_setup_fresh(range_setup, int(time.time() * 1000)):
+            release_signal_reservation(_reservation, "震荡确认已过期")
+            return False, "range_confirmation_expired"
     if (initial_tp_plan is not None and env.simulated and _anchor_last > 0 and price > 0
             and abs(_anchor_last - price) / price > 0.05):
         release_signal_reservation(_reservation, "模拟盘与结构位行情偏差过大")
@@ -344,10 +376,15 @@ def submit_protected_limit_order(inst_id: str, side: str, pos_side: str, size: f
     # 委托订单模式（限价 / 市价 / 智能自适应）。**在此处读**而不是发单前才读：市价单必须先在
     # 这里按现价重锚保护价，才能进下面的几何复验与穿价闸。
     exec_style = str(venue_ctx.get("execution_style") or "").strip().lower() if isinstance(venue_ctx, dict) else ""
+    if is_v2_range:
+        exec_style = "post_only_maker"
     if range_plan:
         raw_order_mode = "limit"
     elif exec_style in ("post_only_maker", "pullback_limit"):
         raw_order_mode = "limit"
+    elif exec_style == "market_ioc" and ctx.get("confidence_tier"):
+        # A tier can permit an IOC; configured order mode and the near-price guard still apply.
+        raw_order_mode = "limit" if os.getenv("ASTRA_ORDER_MODE", "limit").strip().lower() == "limit" else "smart"
     elif exec_style == "market_ioc":
         raw_order_mode = "market"
     else:
@@ -387,7 +424,7 @@ def submit_protected_limit_order(inst_id: str, side: str, pos_side: str, size: f
               f"计划TP={_plan_tp:g}/SL={_plan_sl:g} → 实提TP={effective_tp:g}/SL={effective_sl:g}")
 
     # The 4H plan selects its own absolute target after price re-anchoring.
-    if initial_tp_plan is None:
+    if initial_tp_plan is None and not is_v2_range:
         # 将实际提交的三价回写到 venue_ctx，供上游通知复用
         # 止盈宽度平滑收窄（按实际锚定后的 effective_tp 裁剪）
         try:
@@ -423,7 +460,8 @@ def submit_protected_limit_order(inst_id: str, side: str, pos_side: str, size: f
         if not tick and _venue_spec is not None and not _venue_spec.supports_attached_tp_sl:
             tick = instrument_price_tick(inst_id)
         if initial_tp_plan is None:
-            effective_tp = align_protection_price(effective_tp, tick, is_long=pos_side == "long")
+            tp_round_up = pos_side == ("short" if is_v2_range else "long")
+            effective_tp = align_protection_price(effective_tp, tick, is_long=tp_round_up)
         effective_sl = align_protection_price(effective_sl, tick, is_long=pos_side == "long")
     except (ArithmeticError, ValueError, TypeError) as exc:
         release_signal_reservation(_reservation, "保护价格步长异常")
@@ -445,6 +483,9 @@ def submit_protected_limit_order(inst_id: str, side: str, pos_side: str, size: f
     )
     if not range_plan and exec_style == "post_only_maker":
         ord_type = "post_only"
+    if ctx.get("confidence_tier") and order_mode == "market" and ord_type != "ioc":
+        release_signal_reservation(_reservation, "智能委托缺少 IOC 围栏报价")
+        return False, "tier_ioc_quote_unavailable"
     if ord_type == "ioc":
         _atr_val = float(venue_ctx.get("atr") or 0.0) if isinstance(venue_ctx, dict) else 0.0
         _atr_pct = (_atr_val / _anchor_last) if (_atr_val > 0 and _anchor_last > 0) else 0.0
@@ -513,6 +554,26 @@ def submit_protected_limit_order(inst_id: str, side: str, pos_side: str, size: f
     # Final Non-Bypassable Verification: verify actual effective price, tp and sl
     from scripts.order_risk import validate_quote_geometry_and_rr
     action_type = "BUY_LONG" if pos_side == "long" else "SELL_SHORT"
+    if ctx.get("confidence_tier") or is_v2_range:
+        from scripts.brain.portfolio_v2 import compute_net_rr_and_edge_multiple, estimate_round_trip_cost_pct
+
+        final_style = "pullback_limit" if ord_type == "post_only" else "market_ioc"
+        cost = estimate_round_trip_cost_pct(final_style, spread_bps=_exec_spread_pct * 10_000)
+        net_rr, edge = compute_net_rr_and_edge_multiple(action_type, effective_px, effective_sl, effective_tp, cost)
+        if ctx.get("confidence_tier") and (net_rr < 1.2 or edge < 4.0):
+            release_signal_reservation(_reservation, "净盈亏比或成本倍数不足")
+            return False, "tier_net_edge_below_min"
+
+    if is_v2_range:
+        reason = range_bracket_reason(range_setup, action_type, effective_px, effective_sl, effective_tp)
+        crosses_book = effective_px >= _exec_ask if side == "buy" else effective_px <= _exec_bid
+        if not reason and (crosses_book or not range_price_valid(range_setup, _anchor_last, target=effective_tp)):
+            reason = "range_entry_no_longer_valid"
+        if not reason and (net_rr < 1.2 or edge < 4.0):
+            reason = "range_net_edge_below_min"
+        if reason:
+            release_signal_reservation(_reservation, reason)
+            return False, reason
     _ai_conf = float(venue_ctx.get("confidence", 0.0) or 0.0) if isinstance(venue_ctx, dict) else 0.0
     try:
         from scripts.risk_constants import COUNTER_4H_MIN_CONFIDENCE
@@ -573,9 +634,20 @@ def submit_protected_limit_order(inst_id: str, side: str, pos_side: str, size: f
     if _want_lever > 0:
         _want_lever = max(1.0, min(_want_lever, float(MAX_LEVERAGE or 20.0)))
         try:
-            okx_rest.set_leverage(inst_id, int(_want_lever), mgn_mode="cross",
-                                  pos_side=(pos_side or None))
+            leverage_rows = okx_rest.set_leverage(inst_id, int(_want_lever), mgn_mode="cross",
+                                                   pos_side=(pos_side or None))
+            if ctx.get("confidence_tier"):
+                confirmed = any(
+                    safe_float(row.get("lever") or row.get("cross_leverage_limit") or row.get("leverage"))
+                    == int(_want_lever)
+                    for row in (leverage_rows or []) if isinstance(row, dict)
+                )
+                if not confirmed:
+                    raise ValueError("交易所未确认请求的杠杆档位")
         except Exception as lev_exc:
+            if ctx.get("confidence_tier"):
+                release_signal_reservation(_reservation, "杠杆档位未确认")
+                return False, f"tier_leverage_not_confirmed: {lev_exc}"
             print(f"[杠杆落地] warn {inst_id} 设档至 {int(_want_lever)}x 失败，"
                   f"按账户现档发单（不影响 TP/SL 覆盖）: {lev_exc}")
 
@@ -604,6 +676,49 @@ def submit_protected_limit_order(inst_id: str, side: str, pos_side: str, size: f
                                f"—— 请提高单笔保证金或改用其他标的")
             size = _okx_size_from_margin
 
+    scenario_exit = None
+    entry_plan = ctx.get("entry_plan") or {}
+    if is_v2_range:
+        scenario_exit = {
+            "playbook": RANGE_PLAYBOOK,
+            "invalidation_price": range_setup["low" if pos_side == "long" else "high"],
+        }
+    elif ctx.get("playbook") == "squeeze_breakout" and entry_plan.get("strategy_version"):
+        boundary = safe_float(entry_plan.get("breakout_level"))
+        is_long = pos_side == "long"
+        if not breakout_boundary_valid(boundary, entry_px or _anchor_last, effective_sl, is_long=is_long):
+            release_signal_reservation(_reservation, "breakout_boundary_missing_or_invalid")
+            return False, "breakout_boundary_missing_or_invalid"
+        if not _exec_tick_used or not breakout_boundary_valid(boundary, _anchor_last, effective_sl, is_long=is_long):
+            release_signal_reservation(_reservation, "breakout_execution_quote_inside_range_or_missing")
+            return False, "breakout_execution_quote_inside_range_or_missing"
+        scenario_exit = {"playbook": "squeeze_breakout", "invalidation_price": boundary}
+    watch = ctx.get("entry_watch_guard")
+    now_ms = int(time.time() * 1000)
+    if stop_cooldown_file and ctx.get("schema_version") == "llm_portfolio_v2":
+        stops, corrupt = recent_reentry_stops(
+            stop_cooldown_file, environment=env.mode, account=getattr(env, "identity", ""), now_ms=now_ms,
+        )
+        stop = stops.get(f"{inst_id}_{pos_side}")
+        if corrupt or (stop and not (
+            watch and stop["stopped_ms"] < watch.get("created_ms", 0) < watch.get("confirmed_ms", 0) <= now_ms
+        )):
+            release_signal_reservation(_reservation, "entry_watch_reentry_needs_fresh_close")
+            return False, "entry_watch_reentry_needs_fresh_close"
+    if watch is not None:
+        action = "BUY_LONG" if pos_side == "long" else "SELL_SHORT"
+        if (
+            watch["action"] != action
+            or now_ms >= watch["valid_until_ms"]
+            or ord_type != "post_only"
+            or not _exec_tick_used
+            or not 0 < _exec_bid <= _exec_ask
+            or not watch_price_ok(watch, _anchor_last)
+            or not watch_price_ok(watch, entry_px)
+        ):
+            release_signal_reservation(_reservation, "entry_watch_quote_or_deadline")
+            return False, "entry_watch_quote_or_deadline"
+
     cl_ord_id: Optional[str] = None
     trace_store = None
     if isinstance(venue_ctx, dict):
@@ -615,7 +730,7 @@ def submit_protected_limit_order(inst_id: str, side: str, pos_side: str, size: f
                 cycle_id=str(venue_ctx.get("cycle_id") or ""),
                 inst_id=inst_id,
                 side=side,
-                intent_id=str(venue_ctx.get("intent_id") or ""),
+                intent_id=str(venue_ctx.get("decision_intent_id") or venue_ctx.get("intent_id") or ""),
             )
         )
         venue_ctx.update(client_order_id=cl_ord_id)
@@ -625,7 +740,7 @@ def submit_protected_limit_order(inst_id: str, side: str, pos_side: str, size: f
             trace_store = get_trace_store()
             trace_store.upsert_order_intent(
                 client_order_id=cl_ord_id,
-                intent_id=str(venue_ctx.get("intent_id") or cl_ord_id),
+                intent_id=str(venue_ctx.get("decision_intent_id") or venue_ctx.get("intent_id") or cl_ord_id),
                 cycle_id=str(venue_ctx.get("cycle_id") or ""),
                 account_key=str(getattr(env, "identity", "") or "default"),
                 venue=target_venue,
@@ -660,7 +775,7 @@ def submit_protected_limit_order(inst_id: str, side: str, pos_side: str, size: f
         if cl_ord_id and _is_ambiguous_transport_error(exc):
             if trace_store is not None:
                 try:
-                    trace_store.update_order_intent_state(
+                    trace_store.apply_order_execution(
                         cl_ord_id, state="ambiguous", protection_state="unverified"
                     )
                 except Exception:
@@ -683,7 +798,7 @@ def submit_protected_limit_order(inst_id: str, side: str, pos_side: str, size: f
         else:
             if trace_store is not None and cl_ord_id:
                 try:
-                    trace_store.update_order_intent_state(
+                    trace_store.apply_order_execution(
                         cl_ord_id, state="rejected", protection_state="none"
                     )
                 except Exception:
@@ -700,22 +815,37 @@ def submit_protected_limit_order(inst_id: str, side: str, pos_side: str, size: f
         return False, "exchange accepted response without a verifiable order id"
     # Keep the accepted order identity even when its separate protection request fails.
     ctx = venue_ctx if isinstance(venue_ctx, dict) else {}
+    if scenario_exit:
+        ctx["entry_plan"] = {**entry_plan, "scenario_exit": scenario_exit}
     plan = {**(ctx.get("entry_plan") or {}), "order_id": str(order_id),
             **({"client_order_id": cl_ord_id} if cl_ord_id else {}),
             "account": getattr(env, "identity", ""), "stop_loss": effective_sl, "take_profit": effective_tp}
-    if ctx.get("entry_plan") and plan["account"]:
+    if watch is not None:
+        plan["entry_watch_guard"] = watch
+    if ctx.get("entry_plan"):
+        ctx["entry_plan"] = plan
+    if plan["account"]:
         record_open_intent(inst_id, side, entry_plan=plan)
     else:
         record_open_intent(inst_id, side)
     confirm_signal_reservation(_reservation)
     status = row.get("protectionStatus") or ("exchange_attached" if target_venue == "okx" else "")
-    filled = float(row.get("filledSize") or row.get("accFillSz") or 0)
+    execution = order_execution_fields(row, fallback_state="accepted")
+    filled = execution.get("filled_sz", 0.0)
     if status:
         detail = str(row.get("protectionError") or "")
         if confirm_filled_protection and target_venue == "okx" and ord_type in {"market", "ioc"}:
             try:
                 result = okx_rest.order_details(inst_id, str(order_id))
-                filled = float((result or {}).get("accFillSz") or 0)
+                if isinstance(result, dict):
+                    verified = order_execution_fields(result)
+                    verified_qty = verified.get("filled_sz", filled)
+                    if verified and verified_qty >= filled:
+                        if verified_qty > filled:
+                            execution.pop("fill_px", None)
+                            execution.pop("fee_usdt", None)
+                        execution.update(verified)
+                        filled = execution.get("filled_sz", 0.0)
                 if not result or (not filled and result.get("state") != "canceled"):
                     status, detail = "unverified", "已收到开仓单号，成交仍待回查"
             except Exception as exc:
@@ -729,13 +859,9 @@ def submit_protected_limit_order(inst_id: str, side: str, pos_side: str, size: f
         ctx.update(protection_status=status, protection_detail=detail)
     if trace_store is not None and cl_ord_id:
         try:
-            final_state = "filled" if filled > 0 else ("live" if ord_type in ("limit", "post_only") else "accepted")
-            trace_store.update_order_intent_state(
-                cl_ord_id,
-                state=final_state,
-                venue_order_id=str(order_id),
-                filled_sz=filled,
-                protection_state=str(status or "pending_fill"),
+            trace_store.apply_order_execution(
+                cl_ord_id, venue_order_id=str(order_id), protection_state=str(status or "pending_fill"),
+                **execution,
             )
         except Exception:
             pass

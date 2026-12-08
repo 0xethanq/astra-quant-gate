@@ -72,6 +72,17 @@ export const zhRadar = {
   },
   macroReview: '市场分析',
   posMgmt: '持仓管理',
+  posMgmtStatus: {
+    executed: '已执行',
+    blocked: '已拦截',
+    failed: '执行失败',
+  },
+  posAction: {
+    updateSl: '保本移损',
+    closeMarket: '市价平仓',
+    hold: '顺势持有',
+    scaleOut: '分批锁利',
+  },
   execution: {
     title: "入场执行",
     noRecords: "该周期暂无可核验的入场执行记录",
@@ -89,6 +100,8 @@ export const zhRadar = {
       blocked: "执行风控拦截",
       submitted: "已提交 · 状态待核实",
       submit_unverified: "提交结果待核实",
+      order_unresolved: "订单状态待核对",
+      rejected: "交易所拒单",
       pending: "挂单中",
       partially_filled: "部分成交",
       filled: "已成交",

@@ -88,19 +88,33 @@ function dirOf(a: string): 'long' | 'short' | 'flat' {
   return u.includes('LONG') ? 'long' : u.includes('SHORT') ? 'short' : 'flat';
 }
 
+function posStatusBadge(status?: string): { label: string; class: string } | null {
+  const s = String(status || '').toLowerCase();
+  if (s === 'executed') {
+    return { label: t('dash.radar.posMgmtStatus.executed'), class: 'text-[var(--up)] bg-[var(--up-bg)]' };
+  }
+  if (s === 'blocked') {
+    return { label: t('dash.radar.posMgmtStatus.blocked'), class: 'text-[var(--warn)] bg-[var(--warn-bg)]' };
+  }
+  if (s === 'failed') {
+    return { label: t('dash.radar.posMgmtStatus.failed'), class: 'text-[var(--down)] bg-[var(--down-bg)]' };
+  }
+  return null;
+}
+
 function posActionBadge(action: string): { label: string; class: string } {
   const a = String(action || '').toUpperCase();
   if (a === 'UPDATE_SL') {
-    return { label: '保本移损', class: 'text-[var(--accent)] bg-[var(--accent-bg)]' };
+    return { label: t('dash.radar.posAction.updateSl'), class: 'text-[var(--accent)] bg-[var(--accent-bg)]' };
   }
   if (a === 'CLOSE_MARKET') {
-    return { label: '市价平仓', class: 'text-[var(--warn)] bg-[var(--warn-bg)]' };
+    return { label: t('dash.radar.posAction.closeMarket'), class: 'text-[var(--warn)] bg-[var(--warn-bg)]' };
   }
   if (a === 'HOLD') {
-    return { label: '顺势持有', class: 'text-[var(--ink-2)] bg-[var(--surface-3)]' };
+    return { label: t('dash.radar.posAction.hold'), class: 'text-[var(--ink-2)] bg-[var(--surface-3)]' };
   }
   if (a === 'SCALE_OUT' || a === 'PARTIAL_TP') {
-    return { label: '分批锁利', class: 'text-[var(--up)] bg-[var(--up-bg)]' };
+    return { label: t('dash.radar.posAction.scaleOut'), class: 'text-[var(--up)] bg-[var(--up-bg)]' };
   }
   return { label: a || '—', class: 'text-[var(--ink-3)] bg-[var(--surface-3)]' };
 }
@@ -194,6 +208,13 @@ function posActionBadge(action: string): { label: string; class: string } {
                 <span class="rounded-xs px-1.5 py-0.5 text-3xs font-mono font-medium" :class="posActionBadge(p.action).class">
                   {{ posActionBadge(p.action).label }}
                 </span>
+                <span
+                  v-if="posStatusBadge(p.execution_status)"
+                  class="rounded-xs px-1.5 py-0.5 text-3xs font-mono font-medium"
+                  :class="posStatusBadge(p.execution_status)!.class"
+                >
+                  {{ posStatusBadge(p.execution_status)!.label }}
+                </span>
                 <ConfBadge :value="p.confidence" />
               </div>
               <span v-if="p.suggested_sl_price > 0" class="text-3xs font-mono text-[var(--down)]">
@@ -202,6 +223,12 @@ function posActionBadge(action: string): { label: string; class: string } {
               <span v-else class="text-3xs font-mono text-[var(--ink-3)]">{{ p.action }}</span>
             </div>
             <p class="text-xs text-[var(--ink-2)] leading-body">{{ p.reason || p.reasoning || '--' }}</p>
+            <p
+              v-if="p.execution_reason && p.execution_status && p.execution_status !== 'executed'"
+              class="text-3xs font-mono text-[var(--warn)] leading-body"
+            >
+              {{ p.execution_reason }}
+            </p>
           </div>
         </div>
       </div>

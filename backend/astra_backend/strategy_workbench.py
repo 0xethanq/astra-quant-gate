@@ -1,12 +1,15 @@
 """Versioned trading strategies and account-scoped activation."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import difflib
 import hashlib
 import json
+import os
 from pathlib import Path
-from typing import Any, Literal
+import threading
+from typing import Any, Literal, Mapping
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -23,7 +26,8 @@ ENTRY_STRATEGY_FIELDS = ("strategy_version", "strategy_mode", "strategy_exit_pol
 ONLINE_STRATEGY_MODE = "llm_portfolio_v2"
 ENTRY_V2_PLAN_FIELDS = (
     "playbook", "portfolio_rank", "risk_weight_r", "execution_style",
-    "schema_version", "cycle_id", "net_rr_after_cost", "edge_cost_multiple",
+    "schema_version", "cycle_id", "decision_intent_id", "net_rr_after_cost", "edge_cost_multiple", "breakout_level",
+    "confidence_tier", "time_stop_mult", "real_entry_atr", "expected_horizon_hours",
 )
 
 
@@ -65,6 +69,7 @@ class StrategyDraft(BaseModel):
     wakeup_policy: dict[str, Any] | None = None
     rules: Rules | None = None
     prompt_profile_id: str | None = Field(default=None, max_length=100)
+    prompt_mode: Literal["follow_baseline", "pinned"] | None = None
     prompt_instruction: str | None = Field(default=None, max_length=4000)
     parent_version_id: str | None = Field(default=None, max_length=64)
     hypothesis: str | None = Field(default=None, max_length=500)
@@ -240,7 +245,7 @@ def diff_versions(base_version_id: str, target_version_id: str) -> dict:
     compare_fields = (
         "name", "mode", "schema_version", "cadence_minutes", "exit_policy",
         "entry_policy", "counter_4h_policy", "council_enabled", "position_handoff",
-        "model_binding", "prompt_profile_id", "wakeup_policy", "rules",
+        "model_binding", "prompt_profile_id", "prompt_mode", "wakeup_policy", "rules",
         "hypothesis", "parent_version_id",
     )
     field_diffs = [
@@ -284,11 +289,13 @@ def freeze_draft(draft: StrategyDraft) -> dict:
     if draft.position_handoff == "isolate_legacy":
         spec.pop("position_handoff", None)
     if draft.mode == "llm_portfolio_v2" and draft.counter_4h_policy is None:
-        spec["counter_4h_policy"] = "llm_decides"
+        spec["counter_4h_policy"] = "strict_4h"
     elif draft.counter_4h_policy is None:
         spec.pop("counter_4h_policy", None)
     if draft.wakeup_policy is None:
         spec.pop("wakeup_policy", None)
+    if draft.prompt_mode is None:
+        spec.pop("prompt_mode", None)
     if draft.mode == "llm_portfolio_v2":
         spec["schema_version"] = "llm_portfolio_v2"
     elif draft.schema_version is None:
@@ -296,7 +303,9 @@ def freeze_draft(draft: StrategyDraft) -> dict:
     if not draft.council_enabled:
         spec.pop("council_enabled", None)
     spec["name"] = draft.name.strip()
-    spec["cadence_minutes"] = draft.cadence_minutes or (15 if is_discretionary else 240)
+    spec["cadence_minutes"] = draft.cadence_minutes or (
+        60 if draft.mode == "llm_portfolio_v2" else (15 if is_discretionary else 240)
+    )
     spec["exit_policy"] = draft.exit_policy or ("managed" if is_discretionary else "chandelier")
     if draft.mode != "quant":
         from astra_backend.llm_manager import get_active_llm_runtime
@@ -526,6 +535,35 @@ def set_account_risk_overrides(
     return dict(current)
 
 
+def resolve_strategy_prompt_profile(version: dict | None) -> tuple[dict[str, Any] | None, str | None]:
+    """Return ``(profile, override_text)`` honoring ``prompt_mode == 'follow_baseline'``.
+
+    Versions with ``prompt_mode == 'follow_baseline'`` track the live shipped prompt
+    baseline (plus any local user edits in ``prompt_library.local.json``) so deploying
+    updated prompts takes effect immediately instead of staying frozen on an old snapshot.
+    Explicitly pinned/legacy versions keep their frozen ``prompt_snapshot``.
+    """
+    if not isinstance(version, dict):
+        return None, None
+    mode = str(version.get("prompt_mode") or "").strip().lower()
+    if mode == "follow_baseline":
+        from scripts.ai_brain_trader import read_prompt_override
+        from scripts.prompt_library import active_profile, get_profile, resolve_profile
+
+        pid = str(version.get("prompt_profile_id") or "").strip()
+        try:
+            profile = resolve_profile(get_profile(pid)) if pid else active_profile()
+        except Exception:
+            profile = active_profile()
+        extra = str(version.get("prompt_instruction") or "").strip()
+        override = "\n\n".join(filter(None, (read_prompt_override(), extra)))
+        return profile, override
+    snap = version.get("prompt_snapshot")
+    if isinstance(snap, dict):
+        return snap, str(version.get("prompt_override") or "")
+    return None, None
+
+
 def effective_risk_for_account(account: str, version: dict | None = None) -> dict[str, float | int]:
     from astra_backend import risk_config
 
@@ -536,3 +574,181 @@ def effective_risk_for_account(account: str, version: dict | None = None) -> dic
         if isinstance(overrides, dict):
             baseline.update({key: value for key, value in overrides.items() if key in baseline})
     return baseline
+
+
+def _sync_risk_consumers(rc_mod: Any) -> dict[tuple[Any, str], Any]:
+    """Sync module-level imported constants on active trader modules with reloaded ``rc_mod``."""
+    import sys
+
+    attr_names = (
+        "PORTFOLIO_RISK_BUDGET_USDT",
+        "MAX_TOTAL_EXPOSURE_USDT",
+        "MAX_CONCURRENT_POSITIONS_CAP",
+        "MAX_SAME_DIRECTION_POSITIONS",
+        "MAX_MARGIN_EQUITY_RATIO",
+        "SINGLE_ASSET_EQUITY_RATIO",
+        "MAX_SINGLE_ASSET_MARGIN",
+        "MIN_LEVERAGE",
+        "MAX_LEVERAGE",
+        "RISK_PER_TRADE_EQUITY_RATIO",
+        "MAX_RISK_PER_TRADE_USDT",
+        "MIN_RISK_REWARD_RATIO",
+        "MAX_RISK_REWARD_RATIO",
+        "MIN_ENTRY_CONFIDENCE",
+        "STOP_LOSS_ATR_MULT",
+        "MAX_DAILY_LOSS_USDT",
+        "DAILY_LOSS_EQUITY_RATIO",
+        "TIME_STOP_HOURS",
+        "TIME_STOP_ATR_BAND",
+        "STOP_COOLDOWN_MINUTES",
+        "MAX_SCALE_IN_COUNT",
+        "MIN_SCALE_IN_PROFIT_RATIO",
+        "MIN_SCALE_IN_CONFIDENCE",
+        "SCALE_OUT_ENABLED",
+        "SCALE_OUT_RATIO",
+        "SCALE_OUT_TRIGGER_ATR",
+        "MAX_TAKE_PROFIT_ATR",
+        "MAX_PORTFOLIO_OPEN_RISK_R",
+        "MAX_CORRELATED_RISK_R",
+        "COUNTER_4H_RISK_SCALE",
+        "COUNTER_4H_MIN_CONFIDENCE",
+        "LIMIT_ORDER_TTL_MINUTES",
+        "LIMIT_ORDER_DRIFT_ATR",
+    )
+    module_names = (
+        "scripts.ai_factor_trader",
+        "ai_factor_trader",
+        "scripts.ai_brain_trader",
+        "ai_brain_trader",
+        "scripts.trader.entry_execution",
+        "trader.entry_execution",
+        "scripts.trader.scale_out",
+        "trader.scale_out",
+        "scripts.trader.order_lifecycle",
+        "trader.order_lifecycle",
+        "scripts.trader.position_exit",
+        "trader.position_exit",
+        "scripts.order_risk",
+        "order_risk",
+        "astra_backend.execution.circuit_breaker",
+    )
+    saved: dict[tuple[Any, str], Any] = {}
+    seen_mods: set[int] = set()
+    for mod_name in module_names:
+        mod = sys.modules.get(mod_name)
+        if mod is None or id(mod) in seen_mods:
+            continue
+        seen_mods.add(id(mod))
+        for attr in attr_names:
+            if hasattr(mod, attr) and hasattr(rc_mod, attr):
+                saved[(mod, attr)] = getattr(mod, attr)
+                setattr(mod, attr, getattr(rc_mod, attr))
+    return saved
+
+
+_RISK_APPLY_LOCK = threading.RLock()
+
+_VERSION_RISK_FIELD_MAP: tuple[tuple[str, str, type], ...] = (
+    ("ASTRA_MIN_RISK_REWARD", "min_rr", float),
+    ("ASTRA_MAX_RISK_REWARD", "max_rr", float),
+    ("ASTRA_MAX_PORTFOLIO_OPEN_RISK_R", "max_portfolio_open_r", float),
+    ("ASTRA_MAX_INITIAL_ENTRY_RISK_R", "max_initial_entry_r", float),
+    ("ASTRA_MAX_MARGIN_EQUITY_RATIO", "margin_ratio", float),
+    ("ASTRA_MAX_LEVERAGE", "leverage", float),
+    ("ASTRA_MAX_RISK_PER_TRADE_USDT", "risk_usdt", float),
+    ("ASTRA_MAX_CORRELATED_RISK_R", "max_correlated_r", float),
+)
+
+
+def resolve_version_risk_dict(
+    base_risk: Mapping[str, Any],
+    version: Mapping[str, Any] | None,
+    *,
+    universe_size: int = 1,
+) -> tuple[dict[str, Any], float | None]:
+    """Return a version-scoped copy of ``base_risk`` and optional ``risk_ratio`` override without mutating env."""
+    from scripts.risk_constants import effective_max_positions
+
+    out = dict(base_risk)
+    overrides = (version or {}).get("risk_overrides")
+    if not isinstance(overrides, Mapping) or not overrides:
+        return out, None
+
+    for env_key, risk_key, caster in _VERSION_RISK_FIELD_MAP:
+        raw = overrides.get(env_key)
+        if raw is None or raw == "":
+            continue
+        try:
+            out[risk_key] = caster(raw)
+        except (TypeError, ValueError):
+            continue
+
+    raw_cap = overrides.get("ASTRA_MAX_CONCURRENT_POSITIONS")
+    raw_dir = overrides.get("ASTRA_MAX_SAME_DIRECTION_POSITIONS")
+    if raw_cap is not None or raw_dir is not None:
+        try:
+            cap_val = int(raw_cap) if raw_cap not in (None, "") else int(out.get("max_positions") or 0)
+            dir_val = int(raw_dir) if raw_dir not in (None, "") else int(out.get("max_direction") or 2)
+            total, same = effective_max_positions(
+                max(1, int(universe_size or 1)),
+                cap=cap_val,
+                same_direction_cap=dir_val,
+            )
+            out["max_positions"] = total
+            out["max_direction"] = same
+        except (TypeError, ValueError):
+            pass
+
+    ratio_override: float | None = None
+    raw_ratio = overrides.get("ASTRA_RISK_PER_TRADE_RATIO")
+    if raw_ratio not in (None, ""):
+        try:
+            ratio_override = float(raw_ratio)
+        except (TypeError, ValueError):
+            ratio_override = None
+    return out, ratio_override
+
+
+@contextmanager
+def applied_strategy_risk(account: str, version: dict | None = None):
+    """Apply version-level and account-level risk overrides for the duration of a cycle."""
+    from astra_backend import risk_config
+    import scripts.risk_constants as rc
+
+    ver = version if version is not None else active_strategy(account)
+    overrides: dict[str, Any] = {}
+    for src in ((ver or {}).get("risk_overrides"), get_account_risk_overrides(account)):
+        if isinstance(src, dict):
+            for key, val in src.items():
+                if key in rc.DEFAULTS and val is not None:
+                    overrides[key] = val
+    if not overrides:
+        yield {}
+        return
+
+    with _RISK_APPLY_LOCK:
+        sentinel = object()
+        prev_env: dict[str, Any] = {}
+        saved_attrs: dict[tuple[Any, str], Any] = {}
+        try:
+            for key, val in overrides.items():
+                prev_env[key] = os.environ.get(key, sentinel)
+                os.environ[key] = str(val)
+            risk_config.reload_risk_constants()
+            saved_attrs = _sync_risk_consumers(rc)
+            yield dict(overrides)
+        finally:
+            for key, prev_val in prev_env.items():
+                if prev_val is sentinel:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = str(prev_val)
+            try:
+                risk_config.reload_risk_constants()
+            except Exception:
+                pass
+            for (mod, attr), old_val in saved_attrs.items():
+                try:
+                    setattr(mod, attr, old_val)
+                except Exception:
+                    pass

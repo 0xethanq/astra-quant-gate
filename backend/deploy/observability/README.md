@@ -4,26 +4,23 @@
 
 | 文件 | 作用 |
 |---|---|
-| `prometheus.yml` | 抓取配置（指标端点需管理员鉴权，令牌走**文件注入**，绝不入仓库） |
-| `alerts.yml` | 告警规则（**13 条**，每条对应一次**真实发生过**的故障形态） |
-| `grafana-dashboard.json` | Grafana 面板（导入即用；UID `astra-quant-trader`；**15 个面板 / 26 条查询**） |
+| `prometheus.yml` | 抓取配置（指标端点使用专用令牌，令牌通过文件注入） |
+| `alerts.yml` | 告警规则（**18 条**，每条对应一次**真实发生过**的故障形态） |
+| `grafana-dashboard.json` | Grafana 面板（导入即用；UID `astra-quant-trader`；**18 个面板 / 37 条查询**） |
 | `grafana-datasource.yml` / `grafana-dashboards.yml` | Grafana 自动配置（数据源 + 面板加载） |
-| `docker-compose.yml` | Prometheus + Grafana 一键起（端口**只绑 127.0.0.1**） |
+| `docker-compose.yml` | Prometheus + Alertmanager + Grafana（端口**只绑 127.0.0.1**） |
 
 ## 快速开始
 
+1. 生成独立随机令牌，写入后端共享配置 `backend/config/.env` 的 `ASTRA_METRICS_TOKEN`。首次启动前可写入 `backend/.env`。
+2. 将相同令牌写入 `backend/deploy/observability/metrics_token`，或用 `ASTRA_METRICS_TOKEN_FILE` 指定文件。在 Linux 上，将文件设为 Prometheus 容器用户（UID 65534）可读的 0400。重建或重启 AstraQuant 后端以加载令牌。
+3. 先启动主 Compose 栈，再启动监控栈。Prometheus 通过主栈创建的 `astra-metrics` 网络抓取，后端宿主机端口仍绑定回环地址。
+
 ```sh
-# 1) 令牌文件：内容 = 后端的 ASTRA_ADMIN_TOKEN（与 .env 里一致），权限收紧
-printf '%s' "$ASTRA_ADMIN_TOKEN" > backend/deploy/observability/metrics_token
-chmod 600 backend/deploy/observability/metrics_token
-printf 'backend/deploy/observability/metrics_token\n' >> .gitignore   # 确保不入库
-
-# 2) 拉起（如后端不在本机，改 prometheus.yml 里的 targets）
-ASTRA_GRAFANA_PASSWORD='<自己设>' \
-  docker compose -f backend/deploy/observability/docker-compose.yml up -d
-
-# 3) 打开：Prometheus http://127.0.0.1:9090/targets   Grafana http://127.0.0.1:3000
+ASTRA_GRAFANA_PASSWORD='<设置 Grafana 管理密码>'   docker compose -f backend/deploy/observability/docker-compose.yml up -d
 ```
+
+Prometheus 目标页在 `http://127.0.0.1:9090/targets`，Grafana 在 `http://127.0.0.1:3000`，Alertmanager 在 `http://127.0.0.1:9093`。如需外部通知，通过 `ASTRA_ALERTMANAGER_CONFIG` 挂载包含通知接收器的配置。
 
 ## 告警一览（写清"响了要做什么"）
 
@@ -42,6 +39,11 @@ ASTRA_GRAFANA_PASSWORD='<自己设>' \
 | `ASTRAMarketStreamParseErrors` | 15m 内帧解析失败 > 0 持续 5m | warning | 上游是否改了字段/频道格式（REST 取数不受影响） |
 | `ASTRAMarketStreamConnectErrors` | 15m 内连接/订阅错误 > 2 持续 5m | warning | 连错域、合约名拼错、『已连接但零数据帧』 |
 | `ASTRARiskLimitMissing` | `count(astra_risk_limit) < 10` 持续 30m | warning | `risk_constants` 是否改名/导入失败（取不到就跳过，不补 0） |
+| `ASTRAProtectionWatchdogStale` | `astra_protection_watchdog_age_seconds > 300` 持续 3m | warning | 30s 云端保护看门狗进程与 `protection_watchdog_state.json` 更新状况 |
+| `ASTRAProtectionWatchdogErrors` | `astra_protection_watchdog_errors_count > 0` 持续 2m | critical | 看门狗修复/续期失败详情及裸露持仓保护 LEG 状态 |
+| `ASTRACircuitBreakerActive` | `astra_circuit_breaker_active == 1` 持续 1m | critical | `circuit_breaker.json` 触发原因（暴跌/日亏/WS 警报）与恢复时间 |
+| `ASTRAExecutionUnprotectedIntents` | `astra_execution_order_intents_unprotected > 0` 持续 2m | critical | `astra_trace.db` 中 `protection_state` 异常委托及对应交易所条件单 |
+| `ASTRAGatewayDeliveryBacklog` | `sum(astra_gateway_deliveries_backlog{status=~"pending\|retry\|failed"}) > 20` 持续 10m | warning | 通知渠道连通性与 `astra_gateway.worker` 投递日志 |
 
 阈值都是可调的，但**别调成"永远不响"**：第 137 刀那次 30 小时无信号，代价是约 30 小时不开新仓。
 

@@ -6,9 +6,13 @@
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
+from time import monotonic
 from typing import Any, Dict, List, Optional
 
+from astra_backend.execution.cooldowns import recent_reentry_stops
 from astra_backend.strategy_workbench import ONLINE_STRATEGY_MODE, require_online_strategy
+from scripts.brain.entry_watches import ENTRY_WATCH_PROMPT, load_entry_watches, reconcile_entry_watches
 
 
 def _safe_num(value: Any, default: float = 0.0) -> float:
@@ -306,6 +310,7 @@ def dispatch_llm_and_persist_decisions(*,
     """主脑批次：LLM 请求派发 → 决策解析归一 → 缓存/历史/持仓指令落盘 → 健康记录。"""
     try:
         t0 = time.time()
+        deadline = monotonic() + float(thinking_timeout) if strategy is not None else None
         raw_res = None
         brain_output = None
         content = ""
@@ -314,25 +319,65 @@ def dispatch_llm_and_persist_decisions(*,
         sys_prompt_used = effective_system_prompt
         user_prompt_used = prompt
         schema_v2, addendum_fn, build_repair_fn, validate_v2_fn, _ = _load_v2_modules()
-        if "【PortfolioPlanV2 多体制与风险预算契约】" not in str(sys_prompt_used or ""):
+        if "【15m 箱体均值回归】" not in str(sys_prompt_used or ""):
             sys_prompt_used = str(sys_prompt_used or "") + addendum_fn()
 
         ctx = runtime_context if isinstance(runtime_context, dict) else {}
+        watch_scope = {key: ctx.get(key) for key in ("account_key", "venue", "environment")}
+        watch_scope["strategy_version"] = (strategy or {}).get("id")
+        watch_enabled = all(watch_scope.values()) and watch_scope["environment"] != "unknown"
+        watch_as_of_ms = int(_safe_num(ctx.get("as_of_ms")) or t0 * 1000)
+        prior_watches = {}
+        reentry_stops = {}
+        if watch_enabled:
+            reentry_stops, _ = recent_reentry_stops(
+                Path(AI_DECISION_CACHE_FILE).with_name("stop_cooldown.json"),
+                environment=watch_scope["environment"], account=watch_scope["account_key"], now_ms=watch_as_of_ms,
+            )
+            prior_watches = load_entry_watches(
+                AI_DECISION_CACHE_FILE, watch_scope, packages, now_ms=watch_as_of_ms, reentry_stops=reentry_stops,
+            )
+            sys_prompt_used += ENTRY_WATCH_PROMPT
+            if prior_watches:
+                prompt += "\n\n【已有入场观察与程序判定】\n" + json.dumps(
+                    prior_watches, ensure_ascii=False, separators=(",", ":"),
+                )
+            if reentry_stops:
+                prompt += "\n\n【近期止损与同向重入限制】\n" + json.dumps(
+                    reentry_stops, ensure_ascii=False, separators=(",", ":"),
+                )
+            user_prompt_used = prompt
 
         def validate_plan(parsed):
+            import scripts.risk_constants as _rc
+            _min_lev = int(_safe_num(ctx.get("min_leverage")) or max(1, int(round(float(_rc.MIN_LEVERAGE or 1)))))
+            _max_lev = int(_safe_num(ctx.get("max_leverage")) or max(_min_lev, int(round(float(_rc.MAX_LEVERAGE or 5)))))
             norm, errors = validate_v2_fn(
                 parsed,
                 packages=packages,
                 active_inst_ids=active_inst_ids,
                 usdt_available=_safe_num(ctx.get("usdt_available")) or None,
-                min_leverage=int(_safe_num(ctx.get("min_leverage")) or 2),
-                max_leverage=int(_safe_num(ctx.get("max_leverage")) or 5),
+                min_leverage=_min_lev,
+                max_leverage=_max_lev,
                 min_net_rr=_safe_num(ctx.get("min_net_rr")) or 1.2,
                 strict_v2=True,
             )
             if not isinstance(parsed, dict) or parsed.get("schema_version") != ONLINE_STRATEGY_MODE:
                 errors.insert(0, f"schema_version must be {ONLINE_STRATEGY_MODE}")
             return norm, errors
+
+        _start_mono = monotonic()
+
+        def request_budget(phase: str = "call"):
+            if deadline is None:
+                return {}
+            elapsed = monotonic() - _start_mono
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"LLM 请求已达到本轮决策截止时间 (phase={phase}, elapsed={elapsed:.1f}s/{float(thinking_timeout):.0f}s)"
+                )
+            return {"allow_fallback": False, "total_timeout": remaining}
 
         # Transparent check: is Multi-Agent Council enabled?
         council_enabled = False
@@ -358,7 +403,8 @@ def dispatch_llm_and_persist_decisions(*,
                 brain_output, council_transcript = execute_council_debate(
                     market_prompt=prompt,
                     original_system_prompt=sys_prompt_used,
-                    timeout=float(c_cfg.get("timeout_seconds", 240.0)),
+                    timeout=min(float(c_cfg.get("timeout_seconds", 240.0)),
+                                request_budget("council").get("total_timeout", float("inf"))),
                     runtime_context=runtime_context,
                     portfolio_v2=True,
                 )
@@ -404,7 +450,7 @@ def dispatch_llm_and_persist_decisions(*,
                     temperature=0.2,
                     response_format=req_response_format,
                     timeout=thinking_timeout,
-                    **({"allow_fallback": False} if strategy else {}),
+                    **request_budget("initial_call"),
                 )
                 raw_res = {"usage": usage_dict} if isinstance(usage_dict, dict) else {}
             else:
@@ -438,11 +484,21 @@ def dispatch_llm_and_persist_decisions(*,
             if errors and execute_llm_request:
                 repair_user_prompt = build_repair_fn(errors, content)
                 print(f"[AI Brain Batch] PortfolioPlanV2 结构修复重推 (errors={len(errors)})")
-                content, _, retry_usage, _ = execute_llm_request(
-                    messages=[
+                retry_messages = (
+                    [
+                        {"role": "system", "content": sys_prompt_used},
+                        {"role": "user", "content": prompt},
+                        {"role": "assistant", "content": content},
+                        {"role": "user", "content": repair_user_prompt},
+                    ]
+                    if prompt
+                    else [
                         {"role": "system", "content": sys_prompt_used},
                         {"role": "user", "content": repair_user_prompt},
-                    ],
+                    ]
+                )
+                content, _, retry_usage, _ = execute_llm_request(
+                    messages=retry_messages,
                     model=model_name,
                     base_url=base_url,
                     api_key=api_key,
@@ -451,7 +507,7 @@ def dispatch_llm_and_persist_decisions(*,
                     temperature=0.1,
                     response_format=req_response_format,
                     timeout=thinking_timeout,
-                    **({"allow_fallback": False} if strategy else {}),
+                    **request_budget("repair_retry"),
                 )
                 retry_raw = {"usage": retry_usage} if isinstance(retry_usage, dict) else {}
                 raw_res = _merge_raw_usage(raw_res, retry_raw)
@@ -460,6 +516,13 @@ def dispatch_llm_and_persist_decisions(*,
             if errors:
                 raise ValueError("Invalid PortfolioPlanV2: " + "; ".join(errors[:3]))
 
+        request_budget("post_call")
+        watch_states = {}
+        if watch_enabled:
+            watch_states = reconcile_entry_watches(
+                brain_output, prior_watches, packages, active_inst_ids=active_inst_ids,
+                now_ms=watch_as_of_ms, completed_ms=int(time.time() * 1000), reentry_stops=reentry_stops,
+            )
         decisions_dict = brain_output.get("decisions", {})
         pos_mgmt_list = brain_output.get("position_management", [])
         macro_summary = str(brain_output.get("macro_assessment", "宏观中性震荡"))[:120]
@@ -501,6 +564,9 @@ def dispatch_llm_and_persist_decisions(*,
         for row in standard_cache.values():
             if isinstance(row, dict) and isinstance(row.get("decision"), dict):
                 row["decision"].update(attribution)
+        for inst_id, plans in watch_states.items():
+            if plans and inst_id in standard_cache:
+                standard_cache[inst_id]["entry_watches"] = {"scope": watch_scope, "plans": plans}
 
         full_prompt_text = _build_effective_prompt_text(
             effective_system_prompt=sys_prompt_used, policy_version=policy_version,
@@ -521,9 +587,16 @@ def dispatch_llm_and_persist_decisions(*,
             os_mod=os,
         )
         if cycle_id and isinstance(standard_cache, dict):
-            for row in standard_cache.values():
+            from astra_backend.trace_store import TraceStore
+
+            for inst_id, row in standard_cache.items():
                 if isinstance(row, dict) and isinstance(row.get("decision"), dict):
-                    row["decision"]["cycle_id"] = cycle_id
+                    decision = row["decision"]
+                    decision["cycle_id"] = cycle_id
+                    if decision.get("action") in ("BUY_LONG", "SELL_SHORT"):
+                        decision["decision_intent_id"] = TraceStore.make_intent_id(
+                            cycle_id, inst_id, "entry", decision["action"],
+                        )
 
         # 整档覆盖与 trader 的 venue-decision 读-改-写互斥
         # （astra_backend.file_locks，同锁文件路径即同临界区），防互相回退。

@@ -25,12 +25,13 @@ if str(ROOT) not in sys.path:
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
+from astra_backend.config import resolve_data_dir
 from astra_backend.editions import active_venue
 from astra_backend.file_locks import NonBlockingFileLock
 from scripts.news.events import NewsEventStore, WAKE_MS, assets_for_instruments, qualifying_wakeups
 from scripts.trader.trigger_scanner import scan_factor_triggers
 
-DATA_DIR = ROOT / "data"
+DATA_DIR = resolve_data_dir(ROOT)
 SENTINEL_LOCK_FILE = DATA_DIR / ".event_sentinel.lock"
 TRADER_LOCK_FILE = DATA_DIR / ".ai_factor_trader.lock"
 SENTINEL_STATE_FILE = DATA_DIR / "event_sentinel_state.json"
@@ -38,6 +39,7 @@ SNAPSHOT_FILE = DATA_DIR / "factor_library_snapshot.json"
 POSITION_TRACKER_FILE = DATA_DIR / "position_trackers.json"
 REVERSAL_WATCH_FILE = DATA_DIR / "reversal_watch.json"
 TRADER_SCRIPT = ROOT / "scripts" / "ai_factor_trader.py"
+TRADER_LOG = ROOT / "logs" / "astra_trader.log"
 
 __all__ = [
     "SENTINEL_LOCK_FILE",
@@ -100,7 +102,7 @@ def _synthesize_positions_and_trackers(
         if not isinstance(row, dict):
             continue
         inst_id = str(row.get("instId") or "").strip()
-        side = str(row.get("posSide") or "").strip().lower()
+        side = str(row.get("posSide") or row.get("side") or "").strip().lower()
         if not inst_id:
             if key.endswith("_long") or key.endswith(":long"):
                 inst_id = key[:-5]
@@ -135,7 +137,15 @@ def run_event_sentinel(
     news_account: str = "",
 ) -> Dict[str, Any]:
     """Scan deterministic triggers and wake ``ai_factor_trader`` only when permitted."""
-    if os.getenv("ASTRA_TRADING_PAUSED", "0").strip().lower() in ("1", "true", "yes", "on"):
+    from astra_backend import trading_settings
+
+    key = "ASTRA_TRADING_PAUSED"
+    try:
+        overrides = trading_settings.read(trading_settings.config_path(ROOT))
+    except (OSError, ValueError):
+        return {"woken": False, "skipped_reason": "trading_settings_unavailable", "triggers": []}
+    paused = overrides.get(key, os.getenv(key)) or ""
+    if paused.strip().lower() in ("1", "true", "yes", "on"):
         return {"woken": False, "skipped_reason": "trading_paused", "triggers": []}
 
     if session_state_fn is not None:
@@ -171,13 +181,13 @@ def run_event_sentinel(
     raw_cd = wp.get("cooldown_seconds")
     if raw_cd is None:
         raw_cd = wp.get("cooldown_s")
-    cooldown_s = float(raw_cd) if raw_cd is not None else 600.0
+    cooldown_s = float(raw_cd) if raw_cd is not None else 1200.0
 
     raw_cap = wp.get("max_per_hour")
     if raw_cap is not None:
         max_per_hour = int(raw_cap)
     else:
-        max_per_hour = int(os.getenv("ASTRA_EVENT_SENTINEL_MAX_PER_HOUR") or 4)
+        max_per_hour = int(os.getenv("ASTRA_EVENT_SENTINEL_MAX_PER_HOUR") or 2)
 
     now_ts = float(now_s if now_s is not None else time.time())
     snap_p = Path(snapshot_path) if snapshot_path else SNAPSHOT_FILE
@@ -277,7 +287,15 @@ def run_event_sentinel(
     if spawn_trader_fn is not None:
         spawn_trader_fn(reason, child_env)
     else:
-        subprocess.Popen([sys.executable, str(TRADER_SCRIPT)], env=child_env, cwd=str(ROOT))
+        from astra_gateway.store import GatewayStore
+
+        gw_db = (st_p.parent / "gateway.db") if state_path is not None else (DATA_DIR / "gateway.db")
+        wakeup_payload = {
+            "reason": reason,
+            "news_revisions": child_env.get("ASTRA_NEWS_WAKE_REVISIONS", ""),
+            "requested_at": now_ts,
+        }
+        GatewayStore(gw_db).set_state("wakeup.trader.pending", json.dumps(wakeup_payload, ensure_ascii=False))
     wakeup_history.append(now_ts)
     last_wakeup_ts = now_ts
     _save_state({"last_result": "woken", "last_reason": reason})

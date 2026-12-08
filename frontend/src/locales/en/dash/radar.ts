@@ -66,6 +66,17 @@ export const enRadar = {
   },
   macroReview: 'Market overview',
   posMgmt: 'Position management',
+  posMgmtStatus: {
+    executed: 'Executed',
+    blocked: 'Blocked',
+    failed: 'Failed',
+  },
+  posAction: {
+    updateSl: 'Move SL',
+    closeMarket: 'Market close',
+    hold: 'Hold trend',
+    scaleOut: 'Scale out',
+  },
   execution: {
     title: "Entry execution",
     noRecords: "No verified entry outcomes for this cycle",
@@ -83,6 +94,8 @@ export const enRadar = {
       blocked: "Blocked at execution",
       submitted: "Submitted · status unverified",
       submit_unverified: "Submission unverified",
+      order_unresolved: "Order status unverified",
+      rejected: "Rejected by venue",
       pending: "Pending",
       partially_filled: "Partially filled",
       filled: "Filled",

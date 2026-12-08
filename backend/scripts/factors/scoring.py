@@ -1,7 +1,7 @@
 """复合 alpha 打分与信号建议（基于 OKX 7 梯队量化因子）。
 
 按 6 个维度累加并各自截断（趋势结构 ±15、动量与背离 ±25、衍生品杠杆 ±20、
-订单流意图 ±15、筹码中枢 ±12、盘口失衡 ±10）；极端波动或宽点差施加 0.8 阻尼，
+订单流意图 ±15、筹码中枢 ±12、盘口失衡 ±3）；极端波动或宽点差施加 0.8 阻尼，
 极端资金费率拥挤仅封禁拥挤方向的新单。输入缺失项跳过计分，多空分支严格对称，
 本模块保持零外部取数依赖。
 """
@@ -32,7 +32,7 @@ MOMENTUM_ITEM_CAP = 25.0
 DERIVATIVES_ITEM_CAP = 20.0
 ORDERFLOW_ITEM_CAP = 15.0
 VALUE_AREA_ITEM_CAP = 12.0
-DEPTH_ITEM_CAP = 10.0
+DEPTH_ITEM_CAP = 3.0
 
 #: Taker 买卖比强/弱门槛
 TAKER_RATIO_HIGH = 1.15
@@ -167,9 +167,9 @@ def score_composite_alpha(factors: Dict[str, Any]) -> float:
         a = _num(accel_v)
         in_chop = (adx_raw is not _MISSING and adx < ADX_TREND_THRESHOLD)
         macd_weight = 7.5 if in_chop else 15.0
-        if h > 0 and a > 0 and (rsi_val is None or rsi_val <= 68.0):
+        if h > 0 and a > 0:
             score_mom += macd_weight
-        elif h < 0 and a < 0 and (rsi_val is None or rsi_val >= 32.0):
+        elif h < 0 and a < 0:
             score_mom -= macd_weight
     mdiv = _pick(tm, "macd_divergence")
     if mdiv is not _MISSING:
@@ -213,8 +213,8 @@ def score_composite_alpha(factors: Dict[str, Any]) -> float:
             score_deriv -= 12.0
         elif q == "SHORT_COVERING":        # 价涨 + OI 减：空头回补的虚涨
             score_deriv -= 6.0
-        elif q == "LONG_LIQUIDATION":      # 价跌 + OI 减：多头踩踏出清
-            score_deriv += 6.0
+        elif q == "LONG_LIQUIDATION":      # 价跌 + OI 减：多头踩踏出清，不按多头反抽加分
+            score_deriv += 0.0
     crowding = _pick(sm, "funding_crowding")
     if crowding is not _MISSING:
         c = str(crowding)
@@ -296,7 +296,7 @@ def score_composite_alpha(factors: Dict[str, Any]) -> float:
     score += _cap(score_vp, VALUE_AREA_ITEM_CAP)
 
     # ---------------------------------------------------------------------
-    # 6. 盘口微观失衡 (T1) —— ±10
+    # 6. 盘口微观失衡 (T1) —— ±3
     # ---------------------------------------------------------------------
     score_depth = 0.0
     # 仅在 depth_reliable 为真时纳入盘口 OBI 计分，否则整项跳过
@@ -308,25 +308,18 @@ def score_composite_alpha(factors: Dict[str, Any]) -> float:
         if obi is not _MISSING:
             o = _num(obi)
             if o >= OBI_STRONG_PCT:
-                score_depth += 10.0
+                score_depth += 3.0
             elif o >= OBI_MILD_PCT:
-                score_depth += 5.0
+                score_depth += 1.5
             elif o <= -OBI_STRONG_PCT:
-                score_depth -= 10.0
+                score_depth -= 3.0
             elif o <= -OBI_MILD_PCT:
-                score_depth -= 5.0
+                score_depth -= 1.5
     score += _cap(score_depth, DEPTH_ITEM_CAP)
 
     # ---------------------------------------------------------------------
-    # 7. 横截面 24H 残差均值回归与期现基差（存在才计分，缺失不影响旧基线）—— ±8
-    #    60天 1H 实证：4H 残差追涨 IC=-0.0669（负向噪音），而 24H 残差反向均值回归
-    #    `-residual_ret_24h_pct` 的 +24h IC=+0.2069，故改用 24H 残差反追单计分。
-    # ---------------------------------------------------------------------
+    # 7. 期现基差。24H 残差仅作研究观察，长期样本扣费后未支持计分。
     score_rs = 0.0
-    res_ret_24h = _pick(rs, "residual_ret_24h_pct")
-    if res_ret_24h is not _MISSING:
-        rr24 = _num(res_ret_24h)
-        score_rs += _cap((-rr24 / 3.5) * 6.0, 6.0)
     sp_bps = _pick(rs, "perp_spot_basis_bps")
     if sp_bps is not _MISSING:
         bps = _num(sp_bps)
@@ -353,15 +346,19 @@ def score_composite_alpha(factors: Dict[str, Any]) -> float:
     # ---------------------------------------------------------------------
     crowded_block = CROWDED_DIRECTION_BLOCK.get(str(_pick(sm, "funding_crowding", "")))
     band_s = str(band) if band is not _MISSING else ""
+    _mom_h = _num(hist_v) if hist_v is not _MISSING else 0.0
+    _mom_a = _num(accel_v) if accel_v is not _MISSING else 0.0
+    _trend_up_intact = (regime_4state == "TREND_EXPANSION" and _mom_h > 0 and _mom_a > 0)
+    _trend_dn_intact = (regime_4state == "TREND_EXPANSION" and _mom_h < 0 and _mom_a < 0)
     long_overextended = (
-        (rsi_val is not None and rsi_val > 78.0)
+        (rsi_val is not None and rsi_val > 68.0)
         or zone_s == "OVERBOUGHT_NO_CHASE"
-        or (band_s == "UPPER_EXTREME" and regime_4state != "TREND_EXPANSION")
+        or (band_s == "UPPER_EXTREME" and not _trend_up_intact)
     )
     short_overextended = (
-        (rsi_val is not None and rsi_val < 22.0)
+        (rsi_val is not None and rsi_val < 32.0)
         or zone_s == "OVERSOLD_NO_CHASE"
-        or (band_s == "LOWER_EXTREME" and regime_4state != "TREND_EXPANSION")
+        or (band_s == "LOWER_EXTREME" and not _trend_dn_intact)
     )
     chop_long_reversion = (
         regime_4state == "CHOP_MEAN_REVERSION"
@@ -377,10 +374,14 @@ def score_composite_alpha(factors: Dict[str, Any]) -> float:
         and adx > 0.0
         and adx < ADX_SIGNAL_THRESHOLD
     )
+    macro_ov = factors.get("macro_overlay") if isinstance(factors.get("macro_overlay"), dict) else {}
+    risk_off_tone = str(macro_ov.get("macro_risk_tone") or "").upper() == "RISK_OFF"
+    is_btc_anchor = str(factors.get("name") or factors.get("instId") or "").upper().startswith("BTC")
     long_ok = (score >= SCORE_SIGNAL_THRESHOLD and (adx >= ADX_SIGNAL_THRESHOLD or chop_long_reversion)
                and crowded_block != "BUY_LONG"
                and not long_overextended
-               and macro_4h != "BEAR")
+               and macro_4h != "BEAR"
+               and not (risk_off_tone and not is_btc_anchor))
     short_ok = (score <= -SCORE_SIGNAL_THRESHOLD and (adx >= ADX_SIGNAL_THRESHOLD or chop_short_reversion)
                 and crowded_block != "SELL_SHORT"
                 and not short_overextended

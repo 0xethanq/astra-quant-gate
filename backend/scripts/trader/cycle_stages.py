@@ -76,6 +76,26 @@ def fetch_universe_and_manage_positions(*,
                             or ("short" in _tr_side and _tr_cur > _tr_ep)
                         )
                     )
+                    if not _tr_stop_loss and _tr_inst:
+                        try:
+                            import sys as _sys
+                            _aft_mod = _sys.modules.get("scripts.ai_factor_trader") or _sys.modules.get("ai_factor_trader")
+                            _okx = getattr(_aft_mod, "okx_rest", None) if _aft_mod is not None else None
+                            _hist_fn = getattr(_okx, "positions_history", None) if _okx is not None else None
+                            if callable(_hist_fn):
+                                _hist_rows = _hist_fn(inst_id=_tr_inst, limit=5) or []
+                                for _hr in _hist_rows:
+                                    if not isinstance(_hr, dict):
+                                        continue
+                                    _hr_side = str(_hr.get("posSide") or _hr.get("direction") or _tr_side).lower()
+                                    if _hr_side not in (_tr_side, "net", ""):
+                                        continue
+                                    _rpnl = float(_hr.get("realizedPnl") or _hr.get("pnl") or 0.0)
+                                    if _rpnl < 0:
+                                        _tr_stop_loss = True
+                                    break
+                        except Exception:
+                            pass
                     if _tr_stop_loss and _tr_inst and _tr_side in ("long", "short"):
                         import sys as _sys
                         _aft_mod = _sys.modules.get("scripts.ai_factor_trader") or _sys.modules.get("ai_factor_trader")
@@ -411,6 +431,7 @@ def scan_risk_gates_and_ai_brain(*,
     `session_restricted` 为真时跳过主脑 LLM 调用以在非交易时段节省开销。
     """
     import inspect as _inspect
+    from astra_gateway.decision_outcome import emit_decision_outcome, model_failure_reason
 
     _cb_pos = list(real_pos_dict.values()) if isinstance(real_pos_dict, dict) else None
     _cb_accepts_pos = False
@@ -429,14 +450,28 @@ def scan_risk_gates_and_ai_brain(*,
     ASSET_MARGIN_CAP = effective_single_asset_margin(usdt_available)
 
     brain_cache = {}
+    outcome = ("skipped", "circuit_breaker" if cb_active else restriction_label if session_restricted else "model_disabled")
     # One LLM call covers the full instrument universe and all active positions.
     if not cb_active and execute_batch_ai_brain_cycle and not session_restricted:
+        before_health = read_cycle_health() if read_cycle_health else {}
         try:
             pos_desc = "当前系统总" + venue_position_span(
                 okx_count=active_pos_count, okx_long=long_count, okx_short=short_count,
                 max_positions=MAX_CONCURRENT_POSITIONS)
             # 持仓全景装配
             active_pos_list = _collect_okx_position_payloads(all_factors, trackers)
+            if strategy and isinstance(active_pos_list, list):
+                _strat_id = strategy.get("id")
+                _handoff = str(strategy.get("position_handoff") or "isolate_legacy").strip().lower()
+                if _strat_id and _handoff != "adopt_existing":
+                    for _ap in active_pos_list:
+                        if not isinstance(_ap, dict):
+                            continue
+                        _ap_iid = str(_ap.get("instId") or "")
+                        _ap_side = str(_ap.get("side") or _ap.get("posSide") or "").strip().lower()
+                        _tr = (trackers or {}).get(f"{_ap_iid}_{_ap_side}") or {}
+                        if isinstance(_tr, dict) and _tr.get("strategy_version") != _strat_id:
+                            _ap["legacy_isolated"] = True
             _brain_kwargs = {"usdt_available": usdt_available}
             if strategy:
                 _brain_kwargs["strategy"] = strategy
@@ -454,6 +489,14 @@ def scan_risk_gates_and_ai_brain(*,
                 pass
             brain_cache = execute_batch_ai_brain_cycle(pos_desc, active_pos_list, **_brain_kwargs) or {}
             if brain_cache:
+                actionable = any(
+                    row.get("decision", {}).get("action") in ("BUY_LONG", "SELL_SHORT")
+                    for row in brain_cache.values() if isinstance(row, dict)
+                )
+                quality = [row["data_quality"] for row in brain_cache.values()
+                           if isinstance(row, dict) and "data_quality" in row]
+                outcome = (("skipped", "market_data_unavailable") if quality and "valid" not in quality
+                           else ("plan" if actionable else "wait", ""))
                 refreshed_ok, refreshed_positions, refreshed_error = query_positions()
                 if not refreshed_ok:
                     executed_actions.append(f"AI持仓管理跳过：无法刷新真实仓位 ({refreshed_error})")
@@ -467,6 +510,11 @@ def scan_risk_gates_and_ai_brain(*,
                     save_trackers(trackers)
             else:
                 _hf = read_cycle_health() if read_cycle_health else {}
+                outcome = (
+                    ("failed", model_failure_reason(_hf.get("last_error", "")))
+                    if _hf.get("last_at") and _hf.get("last_at") != before_health.get("last_at")
+                    and _hf.get("last_status") == "failed" else ("skipped", "no_new_decision")
+                )
                 if _hf.get("last_status") == "failed":
                     _cf = int(_hf.get("consecutive_failures", 0) or 0)
                     _warn = f"本轮AI推理失败（连续{_cf}轮｜{_hf.get('last_error') or '未知原因'}），禁止复用旧持仓指令"
@@ -478,6 +526,8 @@ def scan_risk_gates_and_ai_brain(*,
                 else:
                     executed_actions.append("本轮AI推理并发跳过（旧指令不违规复用），禁止复用旧持仓指令")
         except Exception as e:
+            if outcome[0] not in ("plan", "wait"):
+                outcome = ("failed", "decision_exception")
             print(f"[AI Brain Batch Scan Warning] {e}")
     elif not cb_active and session_restricted:
         executed_actions.append(f"[{restriction_label}] 跳过 AI 大模型决策与新开仓（机械风控照常）")
@@ -489,6 +539,7 @@ def scan_risk_gates_and_ai_brain(*,
                       f"——本轮只做持仓风控接管，禁止开新仓")
         print(f"[交易池闸门] {_pool_warn}")
         executed_actions.append(_pool_warn)
+    emit_decision_outcome(*outcome)
     return (ASSET_MARGIN_CAP, brain_cache, cb_active, cb_reason)
 
 

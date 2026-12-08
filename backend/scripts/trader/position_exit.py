@@ -32,6 +32,10 @@ def _sync_stop_with_tracker(
 
 from astra_backend.editions import active_venue as _active_venue
 from astra_backend.math_utils import safe_float
+from scripts.trader.managed_exit_kernel import evaluate_managed_exit_step
+from scripts.trader.scenario_exit import fixed_range_exit, scenario_exit_reason
+from scripts.trader.holding_health import holding_health
+from scripts.trader.confidence_sizing import CHOP_REGIMES
 
 try:                                    # 与 scale_out.py 同源；独立运行时兜底
     from scripts.risk_constants import SCALE_OUT_RATIO
@@ -170,6 +174,7 @@ def manage_position_tp_and_trailing(f, curr_pos, trackers, timestamp_full, execu
     from astra_backend.strategy_workbench import ENTRY_STRATEGY_FIELDS
 
     _pos_side = "long" if is_long else "short"
+    opened_at = safe_float(curr_pos.get("cTime")) / 1000
     _entry_plan = {}
     existing_tracker = trackers.get(pos_key) or {}
     if load_position_entry_plan and not (existing_tracker.get("strategy_version") or existing_tracker.get("dual_engine_setup")):
@@ -185,6 +190,8 @@ def manage_position_tp_and_trailing(f, curr_pos, trackers, timestamp_full, execu
         _dual_setup = str(_entry_plan.get("dual_engine_setup") or f.get("dual_engine_setup") or "").strip()
         entry_exit = _entry_plan.get("strategy_exit_policy")
         entry_chandelier = entry_exit == "chandelier" if entry_exit else _chandelier_4h_flag or bool(_dual_setup)
+        scenario_exit = _entry_plan.get("scenario_exit")
+        range_exit = fixed_range_exit(_entry_plan)
         _trail_atr_mult = safe_float(_entry_plan.get("trail_atr_mult") or f.get("trail_atr_mult"))
         _cached_atr_4h = safe_float(_entry_plan.get("atr_4h")) or _atr_4h_val
         if not _policy_ver or not _policy_hash or _thesis_card is None:
@@ -224,9 +231,11 @@ def manage_position_tp_and_trailing(f, curr_pos, trackers, timestamp_full, execu
         _plan_sl = safe_float(_entry_plan.get("stop_loss"))
         _plan_tp = safe_float(_entry_plan.get("take_profit"))
         _init_sl = _cloud_sl or _plan_sl or _default_sl
-        _init_tp = _cloud_tp or _plan_tp or _default_tp
+        _init_tp = (_plan_tp if range_exit and _plan_tp > 0 else _cloud_tp) or _plan_tp or _default_tp
         if _plan_sl > 0:
             _init_sl = max(_init_sl, _plan_sl) if is_long else min(_init_sl, _plan_sl)
+        entry_ts = opened_at if 0 < opened_at <= now_ts else now_ts
+        initial_stop = _plan_sl if (_plan_sl > 0 and (_plan_sl < entry_px if is_long else _plan_sl > entry_px)) else _init_sl
         trackers[pos_key] = {
             "instId": inst_id,
             "name": name,
@@ -234,6 +243,11 @@ def manage_position_tp_and_trailing(f, curr_pos, trackers, timestamp_full, execu
             "policy_version": _policy_ver,
             "policy_hash": _policy_hash,
             **{key: _entry_plan[key] for key in ENTRY_STRATEGY_FIELDS if _entry_plan.get(key) is not None},
+            **{key: _entry_plan[src] for key, src in (
+                ("open_cycle_id", "cycle_id"), ("open_intent_id", "decision_intent_id"),
+                ("open_client_order_id", "client_order_id"),
+            ) if _entry_plan.get(src)},
+            **({"scenario_exit": scenario_exit} if scenario_exit else {}),
             "decision_source": _decision_source,
             "adopted_role": _adopted_role,
             "strategy_tag": (
@@ -248,14 +262,14 @@ def manage_position_tp_and_trailing(f, curr_pos, trackers, timestamp_full, execu
             **({"trail_atr_mult": _trail_atr_mult} if _trail_atr_mult > 0 else {}),
             "atr_4h": _cached_atr_4h,
             "entryPx": entry_px,
-            "entryTs": now_ts,
+            "entryTs": entry_ts,
             "entryTime": timestamp_full,
             "initialSz": pos_sz,
             "currentSz": pos_sz,
             # 建仓时冻结 entry_sz 与 scale_out_tp，确保 TP1 挂腿与软件判定的价格口径一致（见 scripts/trader/tp1.py）
             "entry_sz": pos_sz,
             "atr_1h": atr_1h_val,
-            "scale_out_tp": None if entry_chandelier else _freeze_tp1_from_entry(
+            "scale_out_tp": None if entry_chandelier or range_exit else _freeze_tp1_from_entry(
                 entry_px, atr, is_long, prec, initial_stop_px=_init_sl
             ),
             "highWaterMark": entry_px,
@@ -263,7 +277,7 @@ def manage_position_tp_and_trailing(f, curr_pos, trackers, timestamp_full, execu
             "waterMarkSource": price_source,
             "trailingStopPx": _init_sl,
             # 建仓时冻结初始止损价作为 1R 分母基准，避免被后续移动止损改写
-            "initialStopPx": _init_sl,
+            "initialStopPx": initial_stop,
             "takeProfitPx": _init_tp,
             "signal_snapshot": build_signal_snapshot(f),
             "stage_desc": "持有监控中"
@@ -272,7 +286,7 @@ def manage_position_tp_and_trailing(f, curr_pos, trackers, timestamp_full, execu
             "instId": inst_id,
             "name": name,
             "side": side_key_part,
-            "entryTs": now_ts,
+            "entryTs": entry_ts,
             "entryTime": timestamp_full,
             "entryPx": entry_px,
             "sz": pos_sz,
@@ -281,8 +295,29 @@ def manage_position_tp_and_trailing(f, curr_pos, trackers, timestamp_full, execu
         })
 
     t = trackers[pos_key]
+    if 0 < opened_at <= now_ts:
+        prior_open = safe_float(t.get("entryTs"))
+        # Some venues expose an update time via cTime; later fills must not reset the timer.
+        t["entryTs"] = min(prior_open, opened_at) if 0 < prior_open <= now_ts else opened_at
+    for field in ("confidence_tier", "time_stop_mult", "real_entry_atr", "playbook", "expected_horizon_hours"):
+        if _entry_plan.get(field) is not None:
+            t.setdefault(field, _entry_plan[field])
     if not t.get("strategy_version") and _entry_plan.get("strategy_version"):
         t.update({key: _entry_plan[key] for key in ENTRY_STRATEGY_FIELDS if _entry_plan.get(key) is not None})
+    if not t.get("scenario_exit") and _entry_plan.get("scenario_exit"):
+        t["scenario_exit"] = _entry_plan["scenario_exit"]
+        opened_at = safe_float(curr_pos.get("cTime")) / 1000
+        if 0 < opened_at <= now_ts:
+            t["entryTs"] = opened_at
+        if fixed_range_exit(t):
+            t["scale_out_tp"] = None
+            target = safe_float(_entry_plan.get("take_profit"))
+            if target > 0:
+                t["takeProfitPx"] = target
+            initial_stop = safe_float(_entry_plan.get("stop_loss"))
+            if initial_stop > 0:
+                t["initialStopPx"] = initial_stop
+    range_exit = fixed_range_exit(t)
     if not t.get("position_uid"):
         try:
             from astra_backend.trace_store import get_trace_store
@@ -295,7 +330,7 @@ def manage_position_tp_and_trailing(f, curr_pos, trackers, timestamp_full, execu
             _open_ts_raw = float(t.get("entryTs") or now_ts)
             _open_ts_ms = int(_open_ts_raw * 1000) if _open_ts_raw < 1e12 else int(_open_ts_raw)
             _uid = get_trace_store().open_or_resolve_position(
-                account_key=str(curr_pos.get("account_key") or "default"),
+                account_key=str(_entry_plan.get("account") or curr_pos.get("account_key") or "default"),
                 venue=pos_venue,
                 environment=_env_mode,
                 inst_id=inst_id,
@@ -305,14 +340,16 @@ def manage_position_tp_and_trailing(f, curr_pos, trackers, timestamp_full, execu
                 initial_sz=float(t.get("initialSz") or pos_sz),
                 strategy_version_id=t.get("strategy_version"),
                 strategy_mode=t.get("strategy_mode"),
-                exit_policy=t.get("strategy_exit_policy"),
-                entry_setup_type=t.get("dual_engine_setup") or (
+                exit_policy="range_target" if range_exit else t.get("strategy_exit_policy"),
+                entry_setup_type=(t.get("scenario_exit") or {}).get("playbook") or t.get("dual_engine_setup") or (
                     (t.get("thesis_card") or {}).get("setup_type")
                     if isinstance(t.get("thesis_card"), dict) else None
                 ),
                 entry_regime=t.get("market_regime"),
                 thesis_card=t.get("thesis_card"),
                 open_cycle_id=t.get("open_cycle_id"),
+                open_intent_id=t.get("open_intent_id"),
+                open_client_order_id=t.get("open_client_order_id"),
                 initial_sl_px=safe_float(t.get("initialStopPx")) or None,
                 current_sl_px=safe_float(t.get("trailingStopPx")) or None,
                 tp1_px=safe_float(t.get("scale_out_tp")) or None,
@@ -391,7 +428,7 @@ def manage_position_tp_and_trailing(f, curr_pos, trackers, timestamp_full, execu
             pos_sz=pos_sz, cur_px=cur_px, fee=close_fee, pnl=pnl_val,
             remark=f"价格 {cur_px} 触及保护止损 {hard_stop_px}，交易所确认平仓",
         ))
-        add_stop_cooldown(inst_id, "long" if is_long else "short", "硬止损")
+        add_stop_cooldown(inst_id, _pos_side, "硬止损" if pnl_val <= 0 else "锁利止损")
         trackers.pop(pos_key, None)
         return True, "已硬止损"
 
@@ -403,7 +440,7 @@ def manage_position_tp_and_trailing(f, curr_pos, trackers, timestamp_full, execu
     _tp2_px = float(t.get("takeProfitPx") or 0.0)
     _tp1_px = float(t.get("scale_out_tp") or 0.0)
     _split_enabled = False
-    if not _chandelier_4h_mode and _tp1_px > 0 and int(t.get("scale_out_phase", 0) or 0) < 1:
+    if not (_chandelier_4h_mode or range_exit) and _tp1_px > 0 and int(t.get("scale_out_phase", 0) or 0) < 1:
         try:
             from scripts.trader.tp1 import tp1_geometry_ok, compute_tp1 as _compute_tp1_checked
             _split_enabled = tp1_geometry_ok(_tp1_px, _tp2_px, cur_px, is_long)
@@ -424,6 +461,14 @@ def manage_position_tp_and_trailing(f, curr_pos, trackers, timestamp_full, execu
             _split_enabled = False
     _pos_min = curr_pos.get("minSz")
     _leg_min_sz = float(_pos_min if _pos_min else (f.get("minSz", 0.01) or 0.01))
+    _init_sl = safe_float(t.get("initialStopPx"), 0.0)
+    _managed_stop_tightened = (
+        hard_stop_px > 0 and _init_sl > 0 and (
+            (is_long and hard_stop_px > _init_sl * 1.0001)
+            or ((not is_long) and hard_stop_px < _init_sl * 0.9999)
+        )
+    )
+    _reconcile_stop = bool(_chandelier_4h_mode or _managed_stop_tightened)
     protected, protection_detail = ensure_cloud_position_protection(
         inst_id, _pos_side, pos_sz, _tp2_px or float(t["takeProfitPx"]), hard_stop_px,
         tp1_px=_tp1_px if _split_enabled else None,
@@ -434,7 +479,7 @@ def manage_position_tp_and_trailing(f, curr_pos, trackers, timestamp_full, execu
         legs_state=t,
         simulated=pos_venue == active_venue and _is_simulated(),
         split_enabled=_split_enabled,
-        **({"reconcile_stop": True} if _chandelier_4h_mode else {}),
+        **({"reconcile_stop": True} if _reconcile_stop else {}),
     )
     if not protected:
         closed, close_detail = close_position_confirmed(
@@ -455,21 +500,41 @@ def manage_position_tp_and_trailing(f, curr_pos, trackers, timestamp_full, execu
         trackers.pop(pos_key, None)
         return True, "保护失效安全退出"
     t["cloudProtection"] = {"verifiedAt": timestamp_full, "detail": protection_detail}
-    if _chandelier_4h_mode and "trailing stop read-back pending" in protection_detail:
+    if _reconcile_stop and "trailing stop read-back pending" in protection_detail:
         executed_actions.append(f"[{name}] 云端移动止损尚未确认，将继续对账: {hard_stop_px:g}")
 
-    pos_regime = str(t.get("market_regime") or f.get("market_regime") or "UNKNOWN")
-    is_chop_pos = (pos_regime in ("CHOP", "CHOP_RANGE"))
-
-    # 2. Volatility Time-Stop Exit (持仓超最长持仓时间且缩量横盘 → 时间止损，参数见后台风控管理页)
-    hold_duration_sec = now_ts - t["entryTs"]
-    # 震荡市紧凑时间止损：若在震荡市入场，2.5 小时无突破即主动释放资金，不空耗 4 小时
-    max_hold_hours = (TIME_STOP_HOURS * 0.625) if (is_chop_pos and not _chandelier_4h_mode) else TIME_STOP_HOURS
-    _time_stop_eligible = (
-        TIME_STOP_HOURS > 0
-        and (not _chandelier_4h_mode or TIME_STOP_HOURS >= 120.0)
+    scenario_reason = t.get("scenario_exit_pending") or scenario_exit_reason(
+        t, f.get("range_bars_15m") or (), is_long=is_long,
+        now_ms=now_ts * 1000, mark=cur_px, favorable_move=cur_profit_px,
     )
-    if _time_stop_eligible and hold_duration_sec > max_hold_hours * 3600 and abs(cur_profit_px) < TIME_STOP_ATR_BAND * atr:
+    if scenario_reason:
+        if scenario_reason != "箱体回归止盈":
+            t["scenario_exit_pending"] = scenario_reason
+        closed, close_detail = close_position_confirmed(inst_id, _pos_side, pos_sz, venue=pos_venue)
+        if not closed:
+            executed_actions.append(f"[{name}] {scenario_reason}平仓失败，仓位仍保留: {close_detail}")
+            return False, "平仓失败"
+        executed_actions.append(f"[{name}] {scenario_reason}，交易所已确认平仓")
+        record_trade(_close_trade_payload(
+            is_long=is_long, timestamp_full=timestamp_full, name=name,
+            action_type=scenario_reason, side_suffix=scenario_reason,
+            pos_sz=pos_sz, cur_px=cur_px, fee=_close_fee(pos_sz, ct_val, cur_px, TAKER_FEE_RATE),
+            pnl=curr_pos["upl"], remark=scenario_reason,
+        ))
+        if scenario_reason == "入场结构失效" or (
+            scenario_reason == "箱体回归时间止损" and safe_float(curr_pos["upl"]) < 0
+        ):
+            add_stop_cooldown(inst_id, _pos_side, "入场结构失效")
+        trackers.pop(pos_key, None)
+        return True, scenario_reason
+    pos_regime = str(t.get("market_regime") or f.get("market_regime") or "UNKNOWN")
+    is_chop_pos = pos_regime in CHOP_REGIMES
+    real_atr = safe_float(f.get("atr_1h"))
+    health = holding_health({**t, "market_regime": pos_regime},
+                            mark=cur_px, is_long=is_long, now=now_ts, atr_1h=real_atr,
+                            time_stop_hours=TIME_STOP_HOURS, time_stop_band=TIME_STOP_ATR_BAND)
+    max_hold_hours = health["max_hold_hours"]
+    if health["time_stop_due"]:
         closed, close_detail = close_position_confirmed(inst_id, "long" if is_long else "short", pos_sz, venue=pos_venue)
         if not closed:
             executed_actions.append(f"[{name}] 时间止损平仓失败，仓位仍保留: {close_detail}")
@@ -482,8 +547,29 @@ def manage_position_tp_and_trailing(f, curr_pos, trackers, timestamp_full, execu
             pos_sz=pos_sz, cur_px=cur_px, fee=close_fee, pnl=curr_pos["upl"],
             remark=f"持仓超 {max_hold_hours:g} 小时无突破，主动平仓释放配比",
         ))
+        if float(curr_pos.get("upl", 0.0) or 0.0) < 0 and add_stop_cooldown:
+            add_stop_cooldown(inst_id, "long" if is_long else "short")
         if pos_key in trackers: del trackers[pos_key]
         return True, "时间止损"
+
+    decay_r = float(_trading_parameter("ASTRA_TIME_DECAY_STOP_R"))
+    r_unit = health["initial_risk_px"]
+    if health["position_stagnation"] and 0 < decay_r < 1 and r_unit > 0 and hard_stop_px > 0:
+        sign = 1 if is_long else -1
+        tightened_px = round(entry_px - sign * decay_r * r_unit, prec)
+        if tightened_px > 0 and sign * (tightened_px - hard_stop_px) > 0 and sign * (cur_px - tightened_px) > 0:
+            synced = _sync_stop_with_tracker(
+                verify_trailing_stop or sync_cloud_algo_stop, inst_id, _pos_side, tightened_px,
+                reason="半程无进展收紧止损", tracker=t,
+            )
+            if synced:
+                t["trailingStopPx"] = tightened_px
+                t["stage_desc"] = "半程无进展，已收紧止损"
+                executed_actions.append(f"[{name}] 半程无进展，保护线收紧至 -{decay_r:g}R")
+
+    if range_exit:
+        t["stage_desc"] = "箱体回归目标及止损监控中"
+        return False, ""
 
     # 2.5 Pure Monotonic 4H Chandelier Trailing Engine (disables 4-tier ratchet/be-lock/4h-chop/TP1)
     if _chandelier_4h_mode:
@@ -513,151 +599,87 @@ def manage_position_tp_and_trailing(f, curr_pos, trackers, timestamp_full, execu
             taker_fee_rate=TAKER_FEE_RATE,
         )
 
-    # 3. Four-Tier Progressive Ratchet Profit-Locking & Momentum Take-Profit Engine
-    # Tier 0.5: Halfway Risk-Cut (+0.55R / +0.85x ATR) -> tighten SL to -0.35R
-    # Tier 1:   Breakeven Lock (+0.80R / +1.15x ATR) -> entry ± 0.30%
-    # Tier 2:   Chandelier Profit Lock (+1.25R / +1.75x ATR) -> lock >= 0.65x ATR + trail peak - 1.1x ATR
-    # Tier 3:   Kinetic Give-Back Cap (+1.35R / +1.85x ATR) -> exit on pullback >= min(0.55x ATR, 40% peak)
-    _init_sl = float(t.get("initialStopPx") or 0.0)
-    _raw_r = abs(entry_px - _init_sl) if (_init_sl > 0 and entry_px > 0) else 0.0
-    _r_unit = min(_raw_r, 3.0 * atr) if _raw_r > 0 else 0.0
-    if _r_unit > 0:
-        tier0_risk_cut_trigger = max(0.55 * atr, min(0.85 * atr, 0.55 * _r_unit))
-        risk_cut_sl = round(entry_px - 0.35 * _r_unit, prec) if is_long else round(entry_px + 0.35 * _r_unit, prec)
-        tier1_breakeven_trigger = (
-            max(0.75 * atr, min(0.95 * atr, 0.65 * _r_unit))
-            if is_chop_pos
-            else max(0.90 * atr, min(1.15 * atr, 0.80 * _r_unit))
-        )
-        tier2_lock_trigger = max(1.40 * atr, min(1.75 * atr, 1.25 * _r_unit))
-        momentum_tp_trigger = max(1.50 * atr, min(1.85 * atr, 1.35 * _r_unit))
-    else:
-        tier0_risk_cut_trigger = 0.85 * atr
-        risk_cut_sl = round(entry_px - 0.50 * atr, prec) if is_long else round(entry_px + 0.50 * atr, prec)
-        tier1_breakeven_trigger = 0.95 * atr if is_chop_pos else 1.15 * atr
-        tier2_lock_trigger = 1.75 * atr
-        momentum_tp_trigger = 1.85 * atr
-    momentum_pullback_buffer = max(0.35 * atr, min(0.55 * atr, 0.40 * max(peak_profit_px, 0.0)))
+    # The original risk distance remains fixed when a stop is tightened.
+    atr = real_atr or safe_float(t.get("real_entry_atr")) or atr
+    old_sl = float(t.get("trailingStopPx", 0.0) or 0.0)
+    peak_key = "highWaterMark" if is_long else "lowWaterMark"
+    decision = evaluate_managed_exit_step(
+        is_long=is_long,
+        entry_px=entry_px,
+        cur_px=cur_px,
+        atr=atr,
+        prec=prec,
+        old_sl=old_sl,
+        peak_price=t.get(peak_key),
+        peak_profit_px=peak_profit_px,
+        r_unit=r_unit,
+        is_chop=is_chop_pos,
+        chandelier_atr_mult=1.8,
+        tier2_lock_atr_mult=1.0,
+        ratchet_fn=ratcheted_trailing_stop,
+    )
+    dynamic_floor_sl = decision.dynamic_floor_sl
+    floor_exit_label = decision.thresholds.floor_exit_label
+    if decision.stage_desc:
+        t["stage_desc"] = decision.stage_desc
 
-    if is_long:
-        # Dynamic Ratchet Stop Calculation for Long（数学见 scripts/trader/protection.py）
-        old_sl = float(t.get("trailingStopPx", 0.0) or 0.0)
-        dynamic_floor_sl, stage_desc = ratcheted_trailing_stop(
-            is_long=True, entry_px=entry_px, atr=atr, prec=prec,
-            peak_profit_px=peak_profit_px, old_sl=old_sl,
-            tier1_breakeven_trigger=tier1_breakeven_trigger,
-            tier2_lock_trigger=tier2_lock_trigger,
-            peak_price=t.get("highWaterMark"),
-            chandelier_atr_mult=1.1,
-            tier0_risk_cut_trigger=tier0_risk_cut_trigger,
-            risk_cut_sl=risk_cut_sl,
-            tier2_lock_atr_mult=0.65,
-        )
-        if stage_desc:
-            t["stage_desc"] = stage_desc
-        
-        # If dynamic floor stop ratcheted up, commit and sync to cloud OCO
-        if dynamic_floor_sl > old_sl and old_sl > 0:
-            t["trailingStopPx"] = dynamic_floor_sl
-            _sync_stop_with_tracker(sync_cloud_algo_stop, inst_id, "long", dynamic_floor_sl, reason=t["stage_desc"], tracker=t)
-        else:
+    # If dynamic floor stop tightened, sync to cloud OCO before advancing tracker stop
+    if decision.sl_tightened:
+        if _sync_stop_with_tracker(
+            verify_trailing_stop or sync_cloud_algo_stop,
+            inst_id, _pos_side, dynamic_floor_sl, reason=t["stage_desc"], tracker=t,
+        ):
             t["trailingStopPx"] = dynamic_floor_sl
 
-        # A. Hit Ratchet Floor Stop (Locked Profit Trigger)
-        if cur_px <= dynamic_floor_sl and peak_profit_px >= tier1_breakeven_trigger:
-            closed, close_detail = close_position_confirmed(inst_id, "long", pos_sz, venue=pos_venue)
-            if not closed:
-                executed_actions.append(f"[{name}] 锁利平多失败，仓位仍保留: {close_detail}")
-                return False, "平仓失败"
-            close_fee = _close_fee(pos_sz, ct_val, cur_px, TAKER_FEE_RATE)
-            pnl_val = curr_pos["upl"]
-            executed_actions.append(f"[{name}] 🛡️ 触发阶梯动态锁利平仓 (净盈亏: {pnl_val:+.2f}U)")
-            record_trade(_close_trade_payload(
-                is_long=is_long, timestamp_full=timestamp_full, name=name,
-                action_type="阶梯锁利", side_suffix="阶梯锁利平仓",
-                pos_sz=pos_sz, cur_px=cur_px, fee=close_fee, pnl=pnl_val,
-                remark=f"最高 {t['highWaterMark']} 触发阶梯利润锁定线 {dynamic_floor_sl}",
-            ))
-            if pos_key in trackers: del trackers[pos_key]
-            return True, "已阶梯锁利"
+    # A. Hit Ratchet Floor Stop (Locked Profit / Risk-Cut Trigger)
+    if decision.exit_action == "FLOOR_EXIT":
+        fail_verb = "多" if is_long else "空"
+        closed, close_detail = close_position_confirmed(inst_id, _pos_side, pos_sz, venue=pos_venue)
+        if not closed:
+            executed_actions.append(f"[{name}] 锁利平{fail_verb}失败，仓位仍保留: {close_detail}")
+            return False, "平仓失败"
+        close_fee = _close_fee(pos_sz, ct_val, cur_px, TAKER_FEE_RATE)
+        pnl_val = curr_pos["upl"]
+        executed_actions.append(f"[{name}] 🛡️ 触发{floor_exit_label}平仓 (净盈亏: {pnl_val:+.2f}U)")
+        wm_label = "最高" if is_long else "最低"
+        record_trade(_close_trade_payload(
+            is_long=is_long, timestamp_full=timestamp_full, name=name,
+            action_type=floor_exit_label, side_suffix=f"{floor_exit_label}平仓",
+            pos_sz=pos_sz, cur_px=cur_px, fee=close_fee, pnl=pnl_val,
+            remark=f"{wm_label} {t[peak_key]} 触发阶梯利润锁定线 {dynamic_floor_sl}",
+        ))
+        if pos_key in trackers:
+            del trackers[pos_key]
+        if not decision.thresholds.lock_active and pnl_val < 0:
+            add_stop_cooldown(inst_id, _pos_side, floor_exit_label)
+        return True, f"已{floor_exit_label}"
 
-        # B. Kinetic Momentum Pullback Exit from Peak
-        if peak_profit_px >= momentum_tp_trigger and cur_px <= (t["highWaterMark"] - momentum_pullback_buffer):
-            closed, close_detail = close_position_confirmed(inst_id, "long", pos_sz, venue=pos_venue)
-            if not closed:
-                executed_actions.append(f"[{name}] 动能见顶移动止盈失败，仓位仍保留: {close_detail}")
-                return False, "平仓失败"
-            close_fee = _close_fee(pos_sz, ct_val, cur_px, TAKER_FEE_RATE)
-            pnl_val = curr_pos["upl"]
+    # B. Kinetic Momentum Pullback Exit from Peak
+    if decision.exit_action == "MOMENTUM_PULLBACK":
+        closed, close_detail = close_position_confirmed(inst_id, _pos_side, pos_sz, venue=pos_venue)
+        if not closed:
+            fail_lbl = "动能见顶" if is_long else "动能见底"
+            executed_actions.append(f"[{name}] {fail_lbl}移动止盈失败，仓位仍保留: {close_detail}")
+            return False, "平仓失败"
+        close_fee = _close_fee(pos_sz, ct_val, cur_px, TAKER_FEE_RATE)
+        pnl_val = curr_pos["upl"]
+        if is_long:
             executed_actions.append(f"[{name}] 🎯 触发高点回撤动能止盈 (净盈亏: {pnl_val:+.2f}U)")
-            record_trade(_close_trade_payload(
-                is_long=is_long, timestamp_full=timestamp_full, name=name,
-                action_type="移动止盈", side_suffix="高点回撤止盈",
-                pos_sz=pos_sz, cur_px=cur_px, fee=close_fee, pnl=pnl_val,
-                remark=f"最高 {t['highWaterMark']} 动能回撤触及移动止盈线",
-            ))
-            if pos_key in trackers: del trackers[pos_key]
-            return True, "已移动止盈"
-
-    else:
-        # Dynamic Ratchet Stop Calculation for Short（数学见 scripts/trader/protection.py）
-        old_sl = float(t.get("trailingStopPx", 0.0) or 0.0)
-        dynamic_floor_sl, stage_desc = ratcheted_trailing_stop(
-            is_long=False, entry_px=entry_px, atr=atr, prec=prec,
-            peak_profit_px=peak_profit_px, old_sl=old_sl,
-            tier1_breakeven_trigger=tier1_breakeven_trigger,
-            tier2_lock_trigger=tier2_lock_trigger,
-            peak_price=t.get("lowWaterMark"),
-            chandelier_atr_mult=1.1,
-            tier0_risk_cut_trigger=tier0_risk_cut_trigger,
-            risk_cut_sl=risk_cut_sl,
-            tier2_lock_atr_mult=0.65,
-        )
-        if stage_desc:
-            t["stage_desc"] = stage_desc
-        
-        # If dynamic floor stop ratcheted down (tightened for short), commit and sync to cloud OCO
-        if dynamic_floor_sl < old_sl and old_sl > 0:
-            t["trailingStopPx"] = dynamic_floor_sl
-            _sync_stop_with_tracker(sync_cloud_algo_stop, inst_id, "short", dynamic_floor_sl, reason=t["stage_desc"], tracker=t)
+            side_suffix = "高点回撤止盈"
+            remark = f"最高 {t[peak_key]} 动能回撤触及移动止盈线"
         else:
-            t["trailingStopPx"] = dynamic_floor_sl
-
-        # A. Hit Ratchet Floor Stop (Locked Profit Trigger)
-        if cur_px >= dynamic_floor_sl and peak_profit_px >= tier1_breakeven_trigger:
-            closed, close_detail = close_position_confirmed(inst_id, "short", pos_sz, venue=pos_venue)
-            if not closed:
-                executed_actions.append(f"[{name}] 锁利平空失败，仓位仍保留: {close_detail}")
-                return False, "平仓失败"
-            close_fee = _close_fee(pos_sz, ct_val, cur_px, TAKER_FEE_RATE)
-            pnl_val = curr_pos["upl"]
-            executed_actions.append(f"[{name}] 🛡️ 触发阶梯动态锁利平仓 (净盈亏: {pnl_val:+.2f}U)")
-            record_trade(_close_trade_payload(
-                is_long=is_long, timestamp_full=timestamp_full, name=name,
-                action_type="阶梯锁利", side_suffix="阶梯锁利平仓",
-                pos_sz=pos_sz, cur_px=cur_px, fee=close_fee, pnl=pnl_val,
-                remark=f"最低 {t['lowWaterMark']} 触发阶梯利润锁定线 {dynamic_floor_sl}",
-            ))
-            if pos_key in trackers: del trackers[pos_key]
-            return True, "已阶梯锁利"
-
-        # B. Kinetic Momentum Pullback Exit from Peak (Symmetric 2.0x ATR profit with 0.75x ATR pullback)
-        if peak_profit_px >= momentum_tp_trigger and cur_px >= (t["lowWaterMark"] + momentum_pullback_buffer):
-            closed, close_detail = close_position_confirmed(inst_id, "short", pos_sz, venue=pos_venue)
-            if not closed:
-                executed_actions.append(f"[{name}] 动能见底移动止盈失败，仓位仍保留: {close_detail}")
-                return False, "平仓失败"
-            close_fee = _close_fee(pos_sz, ct_val, cur_px, TAKER_FEE_RATE)
-            pnl_val = curr_pos["upl"]
             executed_actions.append(f"[{name}] 🎯 触发低点反弹动能止盈 (净盈亏: {pnl_val:+.2f}U)")
-            record_trade(_close_trade_payload(
-                is_long=is_long, timestamp_full=timestamp_full, name=name,
-                action_type="移动止盈", side_suffix="低点反弹止盈",
-                pos_sz=pos_sz, cur_px=cur_px, fee=close_fee, pnl=pnl_val,
-                remark=f"最低 {t['lowWaterMark']} 动能反弹触及移动止盈线",
-            ))
-            if pos_key in trackers: del trackers[pos_key]
-            return True, "已移动止盈"
+            side_suffix = "低点反弹止盈"
+            remark = f"最低 {t[peak_key]} 动能反弹触及移动止盈线"
+        record_trade(_close_trade_payload(
+            is_long=is_long, timestamp_full=timestamp_full, name=name,
+            action_type="移动止盈", side_suffix=side_suffix,
+            pos_sz=pos_sz, cur_px=cur_px, fee=close_fee, pnl=pnl_val,
+            remark=remark,
+        ))
+        if pos_key in trackers:
+            del trackers[pos_key]
+        return True, "已移动止盈"
 
     return False, "持仓监控中"
 

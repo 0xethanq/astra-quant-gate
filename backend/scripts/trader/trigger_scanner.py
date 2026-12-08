@@ -100,6 +100,9 @@ def scan_factor_triggers(
             "btc_volatility_spike",
             "thesis_invalidation",
             "shock_move_detected",
+            "position_stagnation",
+            "adverse_reversal_warning",
+            "profit_giveback_warning",
         ):
             return
         key = f"{inst_id}:{ttype}"
@@ -159,7 +162,9 @@ def scan_factor_triggers(
         ret_1h = _sf(it.get("ret_1h_pct") if it.get("ret_1h_pct") is not None else tm.get("ret_1h_pct"))
         chg_15m = _sf(it.get("chg_15m_pct") if it.get("chg_15m_pct") is not None else tm.get("chg_15m_pct"))
         atr_1h_pct = _sf(vc.get("atr_1h_pct"))
-        if abs(ret_1h) >= 2.5 or abs(chg_15m) >= 1.5 or (inst_id in held_inst_ids and atr_1h_pct >= 4.0):
+        shock_1h_thresh = max(3.0, 2.0 * atr_1h_pct) if atr_1h_pct > 0 else 3.0
+        shock_15m_thresh = max(2.2, 1.5 * atr_1h_pct) if atr_1h_pct > 0 else 2.2
+        if abs(ret_1h) >= shock_1h_thresh or abs(chg_15m) >= shock_15m_thresh or (inst_id in held_inst_ids and atr_1h_pct >= 4.0):
             _emit(
                 inst_id,
                 "shock_move_detected",
@@ -182,9 +187,9 @@ def scan_factor_triggers(
         vwap = _sf(vp.get("vwap_24h"))
         near_vwap = (px > 0 and atr_1h > 0 and vwap > 0 and abs(px - vwap) <= 0.75 * atr_1h)
         if ("BULL" in macro_4h and rsi_zone == "BULL_PULLBACK_BUY" and (near_vwap or score >= 25.0)):
-            _emit(inst_id, "pullback_zone_entered", f"4H多头1H回踩低吸区(score={score:+.1f})", "high")
+            _emit(inst_id, "pullback_zone_entered", f"4H多头1H回踩低吸区(score={score:+.1f})", "medium")
         elif ("BEAR" in macro_4h and rsi_zone == "BEAR_RALLY_SELL" and (near_vwap or score <= -25.0)):
-            _emit(inst_id, "pullback_zone_entered", f"4H空头1H反抽高空区(score={score:+.1f})", "high")
+            _emit(inst_id, "pullback_zone_entered", f"4H空头1H反抽高空区(score={score:+.1f})", "medium")
 
     drift_fn = _load_compute_thesis_drift()
     # 在途仓位假设失效 & 浮盈回吐告警检查
@@ -219,25 +224,15 @@ def scan_factor_triggers(
                     f"持仓体制迁移 {drift.get('entry_regime')}→{drift.get('current_regime')}",
                     "high",
                 )
-        # 盈利回吐告警：MFE >= 0.70R 且已从峰值回吐 >= 0.35R 时唤醒主脑动态止盈/紧跟止损
-        if isinstance(t_row, dict) and inst_id in by_inst:
-            ep = _sf(t_row.get("entryPx") or pos.get("avgPx"))
-            isl = _sf(t_row.get("initialStopPx"))
-            cur_px = _sf(by_inst[inst_id].get("price") or pos.get("markPx"))
-            r_den = abs(ep - isl) if (ep > 0 and isl > 0) else 0.0
-            if r_den > 0 and cur_px > 0:
-                is_long = "long" in side
-                hwm = _sf(t_row.get("highWaterMark") or ep)
-                lwm = _sf(t_row.get("lowWaterMark") or ep)
-                peak_r = ((hwm - ep) if is_long else (ep - lwm)) / r_den
-                cur_r = ((cur_px - ep) if is_long else (ep - cur_px)) / r_den
-                if peak_r >= 0.70 and (peak_r - cur_r) >= 0.35 and cur_r > 0.15:
-                    _emit(
-                        inst_id,
-                        "profit_giveback_warning",
-                        f"盈利峰值+{peak_r:.2f}R回吐至+{cur_r:.2f}R，唤醒评估落袋/锁利",
-                        "high",
-                    )
+            if drift.get("position_stagnation"):
+                _emit(inst_id, "position_stagnation",
+                      f"持仓 {drift.get('hold_hours')}h 无推进，超时线 {drift['max_hold_hours']:g}h", "high")
+            if drift.get("adverse_reversal_warning"):
+                _emit(inst_id, "adverse_reversal_warning", f"持仓已回撤至 {drift['unrealized_r']:+.2f}R", "high")
+            if drift.get("profit_giveback_warning"):
+                _emit(inst_id, "profit_giveback_warning",
+                      f"盈利峰值 {drift['mfe_r']:+.2f}R 回吐至 {drift['unrealized_r']:+.2f}R",
+                      "high" if drift["unrealized_r"] <= 0.25 else "medium")
 
     watches_raw = (prev_state or {}).get("reversal_watch")
     watch_items: List[Dict[str, Any]] = []

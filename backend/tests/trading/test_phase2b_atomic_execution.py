@@ -83,7 +83,7 @@ class WorkbenchAndDispatchTests(unittest.TestCase):
         with mock.patch("astra_backend.llm_manager.get_active_llm_runtime", return_value=fake_rt):
             frozen = freeze_draft(draft)
         self.assertEqual(frozen["position_handoff"], "adopt_existing")
-        self.assertEqual(frozen["counter_4h_policy"], "llm_decides")
+        self.assertEqual(frozen["counter_4h_policy"], "strict_4h")
         self.assertEqual(frozen["schema_version"], "llm_portfolio_v2")
         self.assertEqual(frozen["wakeup_policy"]["max_per_hour"], 3)
 
@@ -325,9 +325,8 @@ class PositionMgmtAndAlgoRemapTests(unittest.TestCase):
             self.assertEqual(ensure_calls[0][0][2], 5.0)
             self.assertEqual(trackers["SOL-USDT-SWAP_short"]["leg_algo_ids"]["sl"], "new-sl-sol")
             self.assertEqual(len(closed_lifecycles), 1)
-            self.assertTrue(os.path.exists(watch_file))
-            watch_data = json.loads(Path(watch_file).read_text(encoding="utf-8"))
-            self.assertEqual(watch_data["ETH-USDT-SWAP"]["closed_side"], "long")
+            # Losing CLOSE_MARKET with invalidation_triggered=True must NOT spawn blind same-cycle reversal_watch
+            self.assertFalse(os.path.exists(watch_file))
 
             # Verify isolate_legacy rejects mismatched version when no CLOSE/SL override exists
             with open(pm_file, "w", encoding="utf-8") as fh:
@@ -500,7 +499,7 @@ class EntryExecutionPhase2BTests(unittest.TestCase):
             mock.patch.object(entry_execution, "MAX_RISK_PER_TRADE_USDT", 0.0),
             mock.patch.object(entry_execution, "MAX_PORTFOLIO_OPEN_RISK_R", 5.0),
             mock.patch.dict(os.environ, {"ASTRA_MAX_CORRELATED_RISK_R": "5.0"}),
-            mock.patch("astra_backend.execution.circuit_breaker.is_in_stop_cooldown", return_value=False),
+            mock.patch.object(entry_execution, "_is_in_whipsaw_reverse_cooldown", return_value=(False, 0)),
         ):
             entry_execution.execute_entry_scan(
                 all_factors=factors,
@@ -750,6 +749,9 @@ class Stage5MtmFundingTests(unittest.TestCase):
                         "portfolio_rank": 1,
                         "risk_weight_r": 0.9,
                         "execution_style": "market_ioc",
+                        "entry_price": 64000.0,
+                        "stop_loss_price": 65500.0,
+                        "take_profit_price": 61000.0,
                         "thesis": "4H breakdown confirmed",
                         "thesis_card": {"thesis_summary": "Breakdown", "invalidation_condition": "reclaim 66000"},
                     }
@@ -924,6 +926,49 @@ class WatchdogSentinelAndSchedulerTests(unittest.TestCase):
             )
             self.assertEqual(cancel_on_fail, [])
             self.assertTrue(fail_rep["errors"])
+
+    def test_watchdog_repairs_only_the_confirmed_entry_intent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            now = 1_800_000_000
+            (root / "open_order_intents.json").write_text(json.dumps([
+                {"instId": "BTC-USDT-SWAP", "side": "buy", "ts": (now - 10) * 1000, "entry_plan": {
+                    "account": "test-account", "order_id": "765", "stop_loss": 62000,
+                }},
+            ]), encoding="utf-8")
+            venue = mock.Mock()
+            venue.positions.return_value = [{
+                "instId": "BTCUSDT", "posSide": "long", "pos": "4", "avgPx": "65000", "cTime": now * 1000,
+            }]
+            venue.pending_algo_orders.return_value = []
+            venue.order_details.return_value = {
+                "ordId": "765", "side": "buy", "accFillSz": "4", "avgPx": "65000", "uTime": now * 1000,
+            }
+            protect = mock.Mock(return_value=(True, "stop verified"))
+            kwargs = dict(
+                okx_rest_mod=venue, ensure_protection_fn=protect, now_s=now,
+                state_path=root / "watchdog.json", tracker_path=root / "trackers.json",
+            )
+            with mock.patch("scripts.okx_runtime.current_environment", return_value=types.SimpleNamespace(
+                identity="other-account", mode="demo",
+            )):
+                self.assertFalse(protection_watchdog.run_protection_watchdog(**kwargs)["repaired"])
+            protect.assert_not_called()
+            with mock.patch("scripts.okx_runtime.current_environment", return_value=types.SimpleNamespace(
+                identity="test-account", mode="demo",
+            )):
+                report = protection_watchdog.run_protection_watchdog(**kwargs)
+            self.assertEqual(len(report["repaired"]), 1)
+            self.assertEqual(protect.call_args.args, ("BTCUSDT", "long", 4.0, 0.0, 62000.0))
+
+    def test_event_sentinel_reads_the_shared_pause_setting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Path(tmp) / "trading_settings.json"
+            settings.write_text('{"ASTRA_TRADING_PAUSED":"1"}', encoding="utf-8")
+            with mock.patch("astra_backend.trading_settings.config_path", return_value=settings), \
+                 mock.patch.dict(os.environ, {"ASTRA_TRADING_PAUSED": "0"}):
+                result = event_sentinel.run_event_sentinel()
+            self.assertEqual(result["skipped_reason"], "trading_paused")
 
     def test_event_sentinel_guards_and_scheduler_windows(self):
         with tempfile.TemporaryDirectory() as tmp:
