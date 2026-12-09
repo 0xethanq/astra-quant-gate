@@ -113,6 +113,10 @@ class StandaloneEditionIsolationTests(unittest.TestCase):
         from astra_backend.portfolio_aggregator import aggregate_venue_accounts
         from scripts import okx_rest
 
+        self.assertTrue(callable(getattr(okx_rest, "order_details", None)))
+        self.assertIn("order_details", getattr(okx_rest, "__all__", ()))
+        self.assertEqual(okx_rest.order_details.__module__, 'scripts.venues.gate_rest')
+
         tz_bj = _dt.timezone(_dt.timedelta(hours=8))
         with mock.patch.dict(os.environ, {"ASTRA_EDITION": 'gate', "ASTRA_TRADING_ENV": 'demo'}):
             msg = dc._not_ready_text()
