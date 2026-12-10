@@ -20,14 +20,20 @@
 
 ## 快速启动
 
+从 [稳定版清单](https://astraquant.top/updates/v1/gate/stable.json) 获取 `tag` 和 `commit`。
+
 ```bash
-git clone https://github.com/0xethanq/astra-quant-gate.git
-cd astra-quant-gate
+TAG=vX.Y.Z
+COMMIT=清单中的完整提交SHA
+git clone --branch "$TAG" --single-branch https://github.com/0xethanq/astra-quant-gate.git &&
+  cd astra-quant-gate && test "$(git rev-parse HEAD)" = "$COMMIT" || exit 1
 cp backend/env.example backend/.env
 # 首次启动前设置唯一的 ASTRA_ADMIN_TOKEN。
 # 编辑 backend/.env 填入 Gate 沙盒/实盘 API Key & Secret 与大模型配置
-docker compose up -d --build
+ASTRA_BUILD_REVISION="$(git rev-parse HEAD)" docker compose up -d --build
 ```
+
+后续升级在宿主机准备。 [稳定版发布与宿主机升级](backend/docs/STABLE_RELEASES.md)
 
 ## Gate 官方邀请与自愿渠道归因说明
 

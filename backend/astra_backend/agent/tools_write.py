@@ -6,7 +6,7 @@ import difflib
 import json
 import re
 import uuid
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from astra_backend import dependencies as deps
 from astra_backend.strategy_workbench import (
@@ -176,6 +176,59 @@ def _propose_strategy_activation(args: Dict[str, Any]) -> Dict[str, Any]:
         unified_diff = list(dv.get("prompt_diff") or [])
 
     is_live = account_mode == "live"
+    warnings = [f"作用账户：{account}（{'实盘 LIVE' if is_live else '模拟 DEMO'}）"]
+    validation_evidence: Optional[Dict[str, Any]] = None
+    try:
+        from astra_backend.strategy_replay_jobs import get_replay_job, list_replay_jobs
+
+        for job_meta in list_replay_jobs():
+            if job_meta.get("status") != "completed":
+                continue
+            req = job_meta.get("request") if isinstance(job_meta.get("request"), dict) else {}
+            if version_id not in (req.get("version_ids") or []):
+                continue
+            full_job = get_replay_job(str(job_meta.get("id") or ""))
+            rep = full_job.get("report") if isinstance(full_job.get("report"), dict) else {}
+            arm = next((a for a in (rep.get("arms") or []) if isinstance(a, dict) and a.get("version_id") == version_id), None)
+            if isinstance(arm, dict):
+                m = arm.get("metrics") or {}
+                rob = arm.get("robustness") or {}
+                gate = rob.get("activation_gate") if isinstance(rob.get("activation_gate"), dict) else {}
+                validation_evidence = {
+                    "job_id": full_job.get("id"),
+                    "data_from": rep.get("data_from"),
+                    "data_until_exclusive": rep.get("data_until_exclusive"),
+                    "total_trades": m.get("total_trades", 0),
+                    "total_return_pct": m.get("total_return_pct", 0.0),
+                    "max_drawdown_pct": m.get("max_drawdown_pct", 0.0),
+                    "dsr": (rob.get("deflated_sharpe") or {}).get("dsr"),
+                    "weekly_ci95_low_pct": (rob.get("weekly_bootstrap") or {}).get("ci95_return_low_pct"),
+                    "weekly_ci95_high_pct": (rob.get("weekly_bootstrap") or {}).get("ci95_return_high_pct"),
+                    "turnover_ratio": rob.get("turnover_ratio"),
+                    "gate_passed": gate.get("passed"),
+                    "gate_warnings": list(gate.get("warnings") or []),
+                }
+                if gate and not gate.get("passed"):
+                    warnings.extend(gate.get("warnings") or [])
+                break
+    except Exception:
+        validation_evidence = None
+
+    if validation_evidence is None:
+        warnings.append("未找到该版本已完成的回放验证报告，建议先在工作台运行回放与防过拟合评估。")
+
+    gate_failed = bool(validation_evidence is None or validation_evidence.get("gate_passed") is False)
+    precheck = {
+        "kind": "strategy_activation",
+        "status": "warn" if gate_failed else "pass",
+        "gate_passed": not gate_failed,
+        "summary": (
+            "未检测到通过防过拟合门禁的回放验证报告，建议先在策略工作台完成回放校验。"
+            if gate_failed
+            else "已通过防过拟合回放验证门禁。"
+        ),
+        "warnings": list(warnings),
+    }
     return {
         "id": _item_id(),
         "domain": "strategy",
@@ -183,6 +236,8 @@ def _propose_strategy_activation(args: Dict[str, Any]) -> Dict[str, Any]:
         "title": f"发布激活策略 · {target_meta['name']}",
         "reason": reason or evidence,
         "evidence": evidence,
+        "validation_evidence": validation_evidence,
+        "precheck": precheck,
         "payload": {
             "account_scope": account,
             "version_id": version_id,
@@ -193,8 +248,12 @@ def _propose_strategy_activation(args: Dict[str, Any]) -> Dict[str, Any]:
         "unified_diff": unified_diff,
         "high_risk": is_live,
         "required_phrase": "PUBLISH LIVE STRATEGY" if is_live else "",
-        "phrase_reason": "实盘账户切换激活策略将直接影响下一周期实盘决策。" if is_live else "",
-        "warnings": [f"作用账户：{account}（{'实盘 LIVE' if is_live else '模拟 DEMO'}）"],
+        "phrase_reason": (
+            "实盘账户切换激活策略将直接影响下一周期实盘决策（且需确认回放防过拟合门禁指标）。"
+            if is_live and gate_failed
+            else ("实盘账户切换激活策略将直接影响下一周期实盘决策。" if is_live else "")
+        ),
+        "warnings": warnings,
         "diff": diffs,
     }
 
@@ -326,6 +385,54 @@ def _propose_risk_update(args: Dict[str, Any]) -> Dict[str, Any]:
         )
         warnings.append(f"命中极端风控区间，应用时需逐字确认：{phrase}")
 
+    # 自动预验证：纯内存执行前后风控一致性冲突差分（绝不落盘）
+    precheck: Dict[str, Any] = {
+        "kind": "risk_audit",
+        "status": "warn" if high_risk else "pass",
+        "before_issues": 0,
+        "after_issues": 0,
+        "new_issues": [],
+        "resolved_issues": [],
+        "high_risk_count": len(high_risk),
+    }
+    try:
+        from astra_backend.config import settings as _cfg_settings
+
+        eff_order_mode = suite_mode or getattr(_cfg_settings, "order_mode", "limit")
+        audit_before = risk_config.audit_risk_consistency(before, order_mode=getattr(_cfg_settings, "order_mode", "limit"))
+        audit_after = risk_config.audit_risk_consistency(candidate, order_mode=eff_order_mode)
+        b_issues = [x for x in (audit_before.get("issues") or []) if isinstance(x, dict)]
+        a_issues = [x for x in (audit_after.get("issues") or []) if isinstance(x, dict)]
+        b_codes = {str(x.get("code") or x.get("title") or "") for x in b_issues}
+        a_codes = {str(x.get("code") or x.get("title") or "") for x in a_issues}
+        new_issues = [
+            {
+                "code": str(x.get("code") or ""),
+                "severity": str(x.get("severity") or "warning"),
+                "title": str(x.get("title") or x.get("code") or ""),
+                "detail": str(x.get("detail") or ""),
+            }
+            for x in a_issues
+            if str(x.get("code") or x.get("title") or "") not in b_codes
+        ]
+        resolved_issues = [
+            str(x.get("title") or x.get("code") or "")
+            for x in b_issues
+            if str(x.get("code") or x.get("title") or "") not in a_codes
+        ]
+        has_new_crit = any(i["severity"] in ("critical", "error") for i in new_issues)
+        precheck.update({
+            "before_issues": len(b_issues),
+            "after_issues": len(a_issues),
+            "new_issues": new_issues,
+            "resolved_issues": resolved_issues,
+            "status": "block_advised" if has_new_crit else ("warn" if (new_issues or high_risk) else "pass"),
+        })
+        for ni in new_issues:
+            warnings.append(f"预检发现新增风控冲突 [{ni['severity']}]：{ni['title']}")
+    except Exception:
+        pass
+
     title = f"应用风控套件「{suite_id}」" if suite_id and not values else f"调整 {len(diffs)} 项风控参数"
     return {
         "id": _item_id(),
@@ -338,6 +445,7 @@ def _propose_risk_update(args: Dict[str, Any]) -> Dict[str, Any]:
         "diff_type": "kv",
         "diff": diffs,
         "warnings": warnings,
+        "precheck": precheck,
         "high_risk": bool(high_risk),
         "required_phrase": phrase,
         "required_phrase_reason": phrase_reason,
@@ -1288,11 +1396,84 @@ WRITE_TOOL_SCHEMAS: List[Dict[str, Any]] = [
     },
 ]
 
+def _propose_playbook_state(args: Dict[str, Any]) -> Dict[str, Any]:
+    from astra_backend.playbook_registry import (
+        PLAYBOOK_CATALOG,
+        VALID_PLAYBOOK_STATES,
+        evaluate_playbook_promotion_gate,
+        load_playbook_registry,
+    )
+
+    pb = str(args.get("playbook") or "").strip()
+    if pb not in PLAYBOOK_CATALOG:
+        raise ValueError(f"未知 Playbook：{pb}")
+    target_state = str(args.get("target_state") or "").strip().upper()
+    if target_state not in VALID_PLAYBOOK_STATES:
+        raise ValueError(f"无效状态 {target_state}，可选：{', '.join(VALID_PLAYBOOK_STATES)}")
+    weight_raw = args.get("weight")
+    weight = float(weight_raw) if weight_raw is not None else None
+    note = str(args.get("note") or args.get("reason") or "").strip()
+    evidence = str(args.get("evidence") or note).strip()
+    force = bool(args.get("force", False))
+
+    reg = load_playbook_registry()["playbooks"][pb]
+    gate = evaluate_playbook_promotion_gate(pb, target_state)
+    blockers = list(gate.get("blockers") or [])
+    precheck = {
+        "kind": "playbook_promotion",
+        "status": "pass" if gate["allowed"] else "warn",
+        "gate_passed": bool(gate["allowed"]),
+        "summary": (
+            f"{pb} 满足迁移至 {target_state} 的经验门禁条件"
+            if gate["allowed"]
+            else f"{pb} 暂不满足 {target_state} 门禁：{'; '.join(blockers)}"
+        ),
+        "warnings": blockers,
+    }
+    diffs = [
+        {
+            "field": "state",
+            "label": "生命周期状态",
+            "before": str(reg.get("state")),
+            "after": target_state,
+        }
+    ]
+    if weight is not None:
+        diffs.append({
+            "field": "weight",
+            "label": "战法权重系数",
+            "before": str(reg.get("weight")),
+            "after": str(round(weight, 4)),
+        })
+    return {
+        "id": _item_id(),
+        "domain": "strategy",
+        "action": "set_playbook_state",
+        "title": f"调整 Playbook · {pb} -> {target_state}",
+        "reason": note or f"提议将 {pb} 状态调整为 {target_state}",
+        "evidence": evidence,
+        "precheck": precheck,
+        "payload": {
+            "playbook": pb,
+            "target_state": target_state,
+            "weight": weight,
+            "note": note,
+            "force": force,
+        },
+        "diff_type": "kv",
+        "high_risk": target_state == "ACTIVE" and reg.get("empirical_tier") in {"experimental", "shadow_guarded"},
+        "required_phrase": "PROMOTE EXPERIMENTAL PLAYBOOK" if (target_state == "ACTIVE" and not gate["allowed"]) else "",
+        "warnings": blockers,
+        "diff": diffs,
+    }
+
+
 _WRITE_BUILDERS = {
     "propose_strategy_version": _propose_strategy_version,
     "propose_llm_strategy_version": _propose_llm_strategy_version,
     "propose_strategy_activation": _propose_strategy_activation,
     "propose_strategy_rollback": _propose_strategy_rollback,
+    "propose_playbook_state": _propose_playbook_state,
     "propose_risk_update": _propose_risk_update,
     "propose_risk_reset": _propose_risk_reset,
     "propose_prompt_edit": _propose_prompt_edit,
@@ -1307,33 +1488,53 @@ _WRITE_BUILDERS = {
     "propose_ops_action": _propose_ops_action,
 }
 
+from astra_backend.strategy_workbench import ONLINE_STRATEGY_MODES as _ONLINE_STRATEGY_MODES
+
 WRITE_TOOL_SCHEMAS.extend([
     {
         "name": "propose_strategy_version",
-        "description": "生成 LLM Portfolio V2 策略版本提案。批准后保存草案，可回测并在策略中心发布。",
+        "description": "生成策略版本提案（支持 candidate_portfolio_v3 / quant_pure / llm_portfolio_v2）。批准后保存草案，可回测并在策略中心发布。",
         "parameters": OnlineStrategyDraft.model_json_schema(),
     },
     {
         "name": "propose_llm_strategy_version",
-        "description": "创建携带改动假设、父版本血缘、风险覆盖参数与 Unified Diff 的 LLM Portfolio V2 候选策略版本提案。",
+        "description": "创建携带改动假设、父版本血缘、风险覆盖参数与 Unified Diff 的策略候选版本提案（支持 V3 / Quant Pure / V2）。",
         "parameters": {
             "type": "object",
             "required": ["name", "hypothesis"],
             "properties": {
                 "name": {"type": "string", "minLength": 1, "maxLength": 80, "description": "候选版本名称"},
-                "mode": {"type": "string", "enum": [ONLINE_STRATEGY_MODE]},
+                "mode": {"type": "string", "enum": list(_ONLINE_STRATEGY_MODES)},
                 "hypothesis": {"type": "string", "minLength": 1, "maxLength": 500, "description": "本次版本改动假设与预期"},
                 "evidence": {"type": "string", "description": "Trace 归因/回测/Shadow 对比证据摘要"},
                 "parent_version_id": {"type": "string", "description": "可选：父策略版本 ID（将自动生成提示词与参数 Unified Diff）"},
-                "schema_version": {"type": "string", "enum": [ONLINE_STRATEGY_MODE]},
+                "schema_version": {"type": "string", "enum": list(_ONLINE_STRATEGY_MODES)},
+                "veto_mode": {"type": "string", "enum": ["llm", "deterministic"]},
                 "cadence_minutes": {"type": "integer", "enum": [15, 30, 60, 120, 240]},
                 "exit_policy": {"type": "string", "enum": ["chandelier", "managed"]},
                 "counter_4h_policy": {"type": "string", "enum": ["llm_decides", "strict_4h"]},
                 "council_enabled": {"type": "boolean"},
+                "include_range_repricing": {"type": "boolean"},
+                "allow_experimental_playbooks": {"type": "boolean"},
                 "prompt_profile_id": {"type": "string", "maxLength": 100},
                 "prompt_instruction": {"type": "string", "maxLength": 4000},
                 "risk_overrides": {"type": "object", "additionalProperties": True, "description": "版本级风控参数覆盖键值"},
                 "wakeup_policy": {"type": "object", "additionalProperties": True},
+            },
+        },
+    },
+    {
+        "name": "propose_playbook_state",
+        "description": "提议调整指定 Playbook 战法的状态（ACTIVE/CANARY/SHADOW_ONLY/DEMOTED/DISABLED）或权重，自动校验经验晋升门禁。",
+        "parameters": {
+            "type": "object",
+            "required": ["playbook", "target_state"],
+            "properties": {
+                "playbook": {"type": "string", "description": "Playbook ID（如 S4_DONCHIAN_BREAKOUT / shock_confirm_fade / wide_range_repricing）"},
+                "target_state": {"type": "string", "enum": ["ACTIVE", "CANARY", "SHADOW_ONLY", "DEMOTED", "DISABLED"]},
+                "weight": {"type": "number", "minimum": 0.0, "maximum": 1.5},
+                "note": {"type": "string"},
+                "evidence": {"type": "string"},
             },
         },
     },
@@ -1344,7 +1545,7 @@ WRITE_TOOL_SCHEMAS.extend([
             "type": "object",
             "required": ["version_id"],
             "properties": {
-                "version_id": {"type": "string", "description": "目标 V2 策略版本 ID"},
+                "version_id": {"type": "string", "description": "目标策略版本 ID"},
                 "reason": {"type": "string", "description": "发布说明"},
                 "evidence": {"type": "string", "description": "回测/Shadow 对比依据"},
             },
@@ -1352,7 +1553,7 @@ WRITE_TOOL_SCHEMAS.extend([
     },
     {
         "name": "propose_strategy_rollback",
-        "description": "提议在当前账户将激活策略回滚到以前生效的 V2 版本（live 环境强制二次确认短语）。",
+        "description": "提议在当前账户将激活策略回滚到以前生效的策略版本（live 环境强制二次确认短语）。",
         "parameters": {
             "type": "object",
             "properties": {

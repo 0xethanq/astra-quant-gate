@@ -1375,7 +1375,82 @@ READ_TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "description": "查看自进化复盘报告（离场质量 MFE/MAE 汇总、影子对照收益提升、币种动态乘数及候选提案队列）。",
         "parameters": {"type": "object", "properties": {}},
     },
+    {
+        "name": "inspect_parity_audit",
+        "description": "查看最新一次实盘↔回测一致性审计报告（意图一致率、计划价格几何偏差、滑点偏差、漂移告警与不匹配样本）。",
+        "parameters": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "inspect_llm_cost_breakdown",
+        "description": "按模型与席位/调用方维度查看大模型调用量、失败次数、平均耗时、Token 消耗及估算费用（USD）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "hours": {"type": "number", "description": "统计最近多少小时（留空或 0 表示累计全量）"},
+            },
+        },
+    },
+    {
+        "name": "inspect_feature_graduation",
+        "description": "评估 4 项默认关闭的高阶能力（影子评估、置信度分档仓位、无进展时间止损、顺势金字塔加仓）的循证毕业就绪度与阻塞条件。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "run_golden": {"type": "boolean", "description": "是否顺带执行离线 BTC 急跌共振黄金压力场景校验（默认 false）"},
+            },
+        },
+    },
+    {
+        "name": "inspect_opportunity_funnel",
+        "description": "查看最新一次多周期候选引擎（V3）的机会漏斗明细、拦截原因统计、持仓逻辑重估及 Zero-Token 节省情况。",
+        "parameters": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "inspect_playbook_scorecard",
+        "description": "查看全部量化策略战法（Playbook）的生命周期状态（ACTIVE/CANARY/SHADOW_ONLY/DEMOTED）、贝叶斯胜率与实盘/影子盈亏记分牌。",
+        "parameters": {"type": "object", "properties": {}},
+    },
 ]
+
+
+def _tool_inspect_parity_audit(args: Dict[str, Any]) -> Dict[str, Any]:
+    _ = args
+    report = _read_data_json("parity_audit_latest.json", None)
+    if not isinstance(report, dict) or not report:
+        return {
+            "ok": True,
+            "has_report": False,
+            "message": "尚未生成实盘↔回测一致性审计报告，可在策略工作台或定时任务中运行一次。",
+        }
+    return {
+        "ok": True,
+        "has_report": True,
+        **report,
+    }
+
+
+def _tool_inspect_llm_cost_breakdown(args: Dict[str, Any]) -> Dict[str, Any]:
+    hours_raw = (args or {}).get("hours")
+    hours: float | None = None
+    if hours_raw not in (None, "", 0, "0"):
+        try:
+            h_val = float(hours_raw)
+            if h_val > 0:
+                hours = min(24.0 * 365.0, h_val)
+        except (TypeError, ValueError):
+            hours = None
+    try:
+        from astra_gateway.publisher import DB_PATH
+        from astra_gateway.store import GatewayStore
+
+        store = GatewayStore(DB_PATH)
+        return {
+            "ok": True,
+            "summary": store.model_stats(detailed=True),
+            "cost_breakdown": store.model_stats_breakdown(hours=hours),
+        }
+    except Exception as exc:
+        return {"ok": False, "error": f"读取模型成本遥测失败：{exc}"}
 
 
 def _tool_inspect_evolution_and_shadow(args: Dict[str, Any]) -> Dict[str, Any]:
@@ -1395,6 +1470,40 @@ def _tool_inspect_evolution_and_shadow(args: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _tool_inspect_feature_graduation(args: Dict[str, Any]) -> Dict[str, Any]:
+    run_golden = bool((args or {}).get("run_golden", False))
+    try:
+        from astra_backend.feature_graduation import evaluate_feature_graduation
+
+        return {"ok": True, **evaluate_feature_graduation(run_golden=run_golden)}
+    except Exception as exc:
+        return {"ok": False, "error": f"评估进阶能力毕业就绪度失败：{exc}"}
+
+
+def _tool_inspect_opportunity_funnel(args: Dict[str, Any]) -> Dict[str, Any]:
+    _ = args
+    rep = _read_data_json("opportunity_funnel_latest.json", None)
+    if not isinstance(rep, dict) or not rep:
+        return {
+            "ok": True,
+            "has_report": False,
+            "message": "尚未生成 V3 机会漏斗快照；切换到 candidate_portfolio_v3 或 quant_pure 运行一轮决策后自动产生。",
+        }
+    return {"ok": True, "has_report": True, **rep}
+
+
+def _tool_inspect_playbook_scorecard(args: Dict[str, Any]) -> Dict[str, Any]:
+    _ = args
+    try:
+        from astra_backend.playbook_registry import compute_playbook_scorecards
+        from astra_backend.strategy_workbench import account_key
+
+        acct = account_key()
+        return {"ok": True, "account_scope": acct, **compute_playbook_scorecards(account_key=acct)}
+    except Exception as exc:
+        return {"ok": False, "error": f"读取 Playbook 记分牌失败：{exc}"}
+
+
 _READ_HANDLERS = {
     "get_system_overview": _tool_get_system_overview,
     "get_live_account_and_positions": _tool_get_live_account_and_positions,
@@ -1412,6 +1521,11 @@ _READ_HANDLERS = {
     "inspect_council_debates": _tool_inspect_council_debates,
     "inspect_order_execution_and_cancels": _tool_inspect_order_execution_and_cancels,
     "inspect_evolution_and_shadow": _tool_inspect_evolution_and_shadow,
+    "inspect_parity_audit": _tool_inspect_parity_audit,
+    "inspect_llm_cost_breakdown": _tool_inspect_llm_cost_breakdown,
+    "inspect_feature_graduation": _tool_inspect_feature_graduation,
+    "inspect_opportunity_funnel": _tool_inspect_opportunity_funnel,
+    "inspect_playbook_scorecard": _tool_inspect_playbook_scorecard,
 }
 
 

@@ -67,6 +67,13 @@ WORKBENCH_ROUTES = {
     ("/trace/cycles", "GET"),
     ("/trace/cycles/{cycle_id}", "GET"),
     ("/trace/positions/{position_uid}", "GET"),
+    ("/parity-audit", "GET"),
+    ("/parity-audit/run", "POST"),
+    ("/feature-graduation", "GET"),
+    ("/feature-graduation/golden-check", "POST"),
+    ("/playbooks", "GET"),
+    ("/playbooks/{playbook}/promote", "POST"),
+    ("/opportunity-funnel", "GET"),
 }
 
 #: 2026-10 显式移除的整段子路由（决策插件 CRUD + 沙箱试跑，共 8 条）。

@@ -20,14 +20,20 @@
 
 ## Quick Start
 
+Use the `tag` and `commit` from the [stable manifest](https://astraquant.top/updates/v1/gate/stable.json).
+
 ```bash
-git clone https://github.com/0xethanq/astra-quant-gate.git
-cd astra-quant-gate
+TAG=vX.Y.Z
+COMMIT=full_commit_from_manifest
+git clone --branch "$TAG" --single-branch https://github.com/0xethanq/astra-quant-gate.git &&
+  cd astra-quant-gate && test "$(git rev-parse HEAD)" = "$COMMIT" || exit 1
 cp backend/env.example backend/.env
 # Set a unique ASTRA_ADMIN_TOKEN before startup.
 # Configure Gate API Key/Secret (2-key auth, no passphrase needed) + LLM key in backend/.env
-docker compose up -d --build
+ASTRA_BUILD_REVISION="$(git rev-parse HEAD)" docker compose up -d --build
 ```
+
+Prepare later upgrades on the host. [Stable release guide](backend/docs/STABLE_RELEASES.md)
 
 ## Official Gate Invitation & Compliance Attribution
 
