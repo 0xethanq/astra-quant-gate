@@ -2,9 +2,14 @@
 
 # AstraQuant · Gate Edition
 
-**Self-Hosted 24/7 Gate.io V4 USDT-M Perpetual AI Quant Workstation**
+**Self-hosted 24/7 Gate.io V4 USDT-M perpetuals AI quant terminal (`v1.0.2 GA`)**
 
-[English](README.en.md) · [简体中文](README.md) · [Live Demo](https://gate.astraquant.top/) · [20% Fee Rebate](https://www.gate.com/share/MCHDBKYF) · [TradeSkill CLI](https://tradeskill.si/en/exchanges/gate.html)
+[![Version](https://img.shields.io/badge/Version-v1.0.2_GA-FF5E2B?style=flat-square)](https://gate.astraquant.top/)
+[![Exchange](https://img.shields.io/badge/Exchange-Gate_V4_API-2354E6?style=flat-square)](https://www.gate.com/share/MCHDBKYF)
+[![Python](https://img.shields.io/badge/Python-3.14-3776AB?style=flat-square&logo=python&logoColor=white)](https://python.org)
+[![Vue 3](https://img.shields.io/badge/Vue-3.5_+_Vite_8-4FC08D?style=flat-square&logo=vuedotjs&logoColor=white)](https://vuejs.org)
+
+**English** · [简体中文](README.md) · [Live Terminal](https://gate.astraquant.top/) · [3-Site Portal](https://astraquant.top/en/) · [20% Fee Rebate](https://www.gate.com/share/MCHDBKYF) · [TradeSkill CLI](https://tradeskill.si/en/exchanges/gate.html)
 
 </div>
 
@@ -12,35 +17,43 @@
 
 ## Overview
 
-**AstraQuant Gate Edition** is the dedicated single-venue distribution built specifically for **Gate.io V4 USDT-Settled Perpetual Futures** (`BTC_USDT`, `ETH_USDT`, `SOL_USDT`, ...):
+**AstraQuant Gate Edition** is a single-venue, self-hosted trading and operations terminal engineered natively for **Gate.io V4 USDT-Settled Perpetual Futures** (`BTC_USDT`, `ETH_USDT`, `SOL_USDT`, ...).
 
-- **Native Gate V4 Signed REST & Public Data**: HMAC-SHA512 request signing (`id_string` precision safe), Gate `contract_stats` derivatives telemetry, and 7-tier quantitative factor scoring.
-- **Independent Trigger SL/TP Protection**: Synthetic OCO lifecycle over Gate `/api/v4/futures/usdt/price_orders` with native amend, orphan-order sweep on `close_position`, and instant post-fill protective mounting.
-- **Zero Cross-Venue Leakage**: Clean standalone codebase targeting `api.gateio.ws` (Live) and `fx-api-testnet.gateio.ws` (Sandbox), with optional `ASTRA_STRICT_PROMO_MODE=1` clean mode.
+- **Native Gate V4 Signed REST & Market Stack**: HMAC-SHA512 request signing (`id_string` precision safe), `contract_stats` derivatives telemetry, and 7-tier microstructure factor scoring.
+- **V3 Multi-Playbook & 62 Fail-Closed Risk Guardrails**: Defaults to quant-first V3 multi-playbook routing (Zero-Token Idle + AI risk veto) and deterministic `quant_pure`, backed by a 6-tab Strategy Config (Workbench, Risk & Orders, Model Council, Prompts, Memory & Review, Windows & Jobs), conversational AI Assistant with Diff rollback, and 62 shared demo/live physical risk checks.
+- **Independent Trigger SL/TP Protection**: Synthetic OCO lifecycle over Gate `/api/v4/futures/usdt/price_orders` with native amend, post-fill protection mounting, and automatic orphan-order cleanup on close.
+- **2-Key Single-Venue Isolation**: Uses `API Key + Secret Key` only (no passphrase) targeting `api.gateio.ws` (Live) and `fx-api-testnet.gateio.ws` (Sandbox), plus optional `ASTRA_STRICT_PROMO_MODE=1` clean mode.
+
+---
 
 ## Quick Start
 
-Use the `tag` and `commit` from the [stable manifest](https://astraquant.top/updates/v1/gate/stable.json).
+Fetch the pinned `tag` and `commit` from the [Gate stable manifest](https://astraquant.top/updates/v1/gate/stable.json):
 
 ```bash
-TAG=vX.Y.Z
+TAG=v1.0.2
 COMMIT=full_commit_from_manifest
 git clone --branch "$TAG" --single-branch https://github.com/0xethanq/astra-quant-gate.git &&
   cd astra-quant-gate && test "$(git rev-parse HEAD)" = "$COMMIT" || exit 1
+
 cp backend/env.example backend/.env
-# Set a unique ASTRA_ADMIN_TOKEN before startup.
-# Configure Gate API Key/Secret (2-key auth, no passphrase needed) + LLM key in backend/.env
+chmod 600 backend/.env
+# Set a unique ASTRA_ADMIN_TOKEN, LLM key, and Gate API Key + Secret (no passphrase) in backend/.env
 ASTRA_BUILD_REVISION="$(git rev-parse HEAD)" docker compose up -d --build
 ```
 
-Prepare later upgrades on the host. [Stable release guide](backend/docs/STABLE_RELEASES.md)
+For host-side pinned upgrades, see [Stable release guide](backend/docs/STABLE_RELEASES.md).
 
-## Official Gate Invitation & Compliance Attribution
+---
 
-- **New Account 20% Fee Rebate**: Register via [gate.com/share/MCHDBKYF](https://www.gate.com/share/MCHDBKYF) (`MCHDBKYF`)
+## Gate Invitation & Opt-In Attribution
+
+- **Official 20% Fee Rebate**: Register an isolated bot account via [gate.com/share/MCHDBKYF](https://www.gate.com/share/MCHDBKYF) (code `MCHDBKYF`). Existing accounts work unchanged.
 - **Opt-In Channel Attribution**: Orders attach `X-Gate-Channel-Id` **only** when explicitly enabled by the operator and `ASTRA_GATE_CHANNEL_ID` is configured.
 
-## Sister Project: TradeSkill CLI & Illustrated Setup Guide
+---
 
-- **Gate CLI & Research Skills**: [TradeSkill Gate Hub](https://tradeskill.si/en/exchanges/gate.html) ([`0xethanq/crypto-trading-skills`](https://github.com/0xethanq/crypto-trading-skills)) — Official keyless market intelligence & risk audit skills for Claude Code, Cursor, and Codex.
-- **Step-by-Step Setup & Rebate Walkthrough**: [24/7 Gate AI Trading Bot Guide](https://tradeskill.si/en/guides/astraquant-247-gate-ai-trading-bot.html) · [Rebate Calculator](https://tradeskill.si/en/rebates.html?venue=gate)
+## Sister Project: TradeSkill
+
+- **Gate CLI & Research Skills**: [TradeSkill Gate Hub](https://tradeskill.si/en/exchanges/gate.html) ([`0xethanq/crypto-trading-skills`](https://github.com/0xethanq/crypto-trading-skills)) — Keyless market intelligence & risk audit skills for Claude Code, Cursor, and Codex.
+- **Deployment & Rebate Guide**: [Gate Edition Guide](https://tradeskill.si/en/guides/astraquant-247-gate-ai-trading-bot.html) · [Fee Rebate Calculator](https://tradeskill.si/en/rebates.html?venue=gate)
