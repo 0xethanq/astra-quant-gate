@@ -2,9 +2,9 @@
 
 # AstraQuant · Gate 专版
 
-**面向 Gate.io V4 USDT 永续合约的自托管 AI 量化决策与执行终端（`v1.0.2 GA`）**
+**面向 Gate.io V4 USDT 永续合约的自托管 AI 量化决策与执行终端（`v1.0.3 GA`）**
 
-[![Version](https://img.shields.io/badge/Version-v1.0.2_GA-FF5E2B?style=flat-square)](https://gate.astraquant.top/)
+[![Version](https://img.shields.io/badge/Version-v1.0.3_GA-FF5E2B?style=flat-square)](https://gate.astraquant.top/)
 [![Exchange](https://img.shields.io/badge/Exchange-Gate_V4_API-2354E6?style=flat-square)](https://www.gatewebsite.com/share/MCHDBKYF)
 [![Python](https://img.shields.io/badge/Python-3.14-3776AB?style=flat-square&logo=python&logoColor=white)](https://python.org)
 [![Vue 3](https://img.shields.io/badge/Vue-3.5_+_Vite_8-4FC08D?style=flat-square&logo=vuedotjs&logoColor=white)](https://vuejs.org)
@@ -31,7 +31,7 @@
 从 [Gate 稳定版清单](https://astraquant.top/updates/v1/gate/stable.json) 获取锁定 `tag` 与 `commit`：
 
 ```bash
-TAG=v1.0.2
+TAG=v1.0.3
 COMMIT=清单中的完整提交SHA
 git clone --branch "$TAG" --single-branch https://github.com/0xethanq/astra-quant-gate.git &&
   cd astra-quant-gate && test "$(git rev-parse HEAD)" = "$COMMIT" || exit 1

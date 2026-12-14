@@ -1,7 +1,10 @@
 """Public dashboard, real-time market data, and cache endpoints."""
 from __future__ import annotations
+from collections import OrderedDict
+import contextlib
 import json
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -25,7 +28,9 @@ from scripts.trader.entry_outcomes import with_entry_outcomes
 router = APIRouter(tags=["dashboard"])
 router.include_router(plaza_router)
 
-_CANDLES_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_CANDLES_CACHE_MAX = 256
+_CANDLES_CACHE: OrderedDict[str, tuple[float, list[dict[str, Any]]]] = OrderedDict()
+_CANDLES_CACHE_LOCK = threading.Lock()
 
 
 @router.get("/api/all")
@@ -272,11 +277,10 @@ def public_ledger(all_time: bool = Query(default=False)) -> dict[str, Any]:
         import sqlite3
         from scripts.db_manager import DB_PATH
         if os.path.exists(DB_PATH):
-            conn = sqlite3.connect(DB_PATH)
-            cur = conn.cursor()
-            cur.execute("SELECT count(*) FROM trades")
-            db_count = cur.fetchone()[0]
-            conn.close()
+            with contextlib.closing(sqlite3.connect(DB_PATH)) as conn:
+                cur = conn.cursor()
+                cur.execute("SELECT count(*) FROM trades")
+                db_count = cur.fetchone()[0]
     except Exception:
         pass
 
@@ -329,7 +333,10 @@ def market_candles(inst_id: str, bar: str = "1H", limit: int = 150, response: Re
     limit = max(10, min(limit, 300))
     cache_key = f"{inst_id}:{bar}:{limit}" if edition.venue == "okx" else f"{edition.venue}:{inst_id}:{bar}:{limit}"
     now_ts = time.time()
-    cached = _CANDLES_CACHE.get(cache_key)
+    with _CANDLES_CACHE_LOCK:
+        cached = _CANDLES_CACHE.get(cache_key)
+        if cached is not None:
+            _CANDLES_CACHE.move_to_end(cache_key)
     if cached and (now_ts - cached[0] < 1.0):
         return {"instId": inst_id, "bar": bar, "candles": cached[1], "source": "cache"}
     try:
@@ -350,7 +357,11 @@ def market_candles(inst_id: str, bar: str = "1H", limit: int = 150, response: Re
             except (ValueError, IndexError):
                 continue
         if candles:
-            _CANDLES_CACHE[cache_key] = (now_ts, candles)
+            with _CANDLES_CACHE_LOCK:
+                _CANDLES_CACHE[cache_key] = (now_ts, candles)
+                _CANDLES_CACHE.move_to_end(cache_key)
+                while len(_CANDLES_CACHE) > _CANDLES_CACHE_MAX:
+                    _CANDLES_CACHE.popitem(last=False)
             return {"instId": inst_id, "bar": bar, "candles": candles, "source": f"{edition.display_name} REST"}
         raise RuntimeError("upstream returned no candles (all fallback levels exhausted)")
     except Exception as exc:
@@ -574,6 +585,17 @@ def admin_page(subpath: str = "", request: Request = None) -> Response:
 
 
 # Web 外壳路由（在主应用中最后挂载，优先级低于前序 API 路由）
+
+@router.get("/boot.js", include_in_schema=False)
+async def boot_js():
+    f = os.path.join(str(VUE_DIST), "boot.js")
+    if os.path.isfile(f):
+        return FileResponse(f, media_type="application/javascript", headers={"Cache-Control": "public, max-age=3600, s-maxage=86400"})
+    pf = os.path.join(str(REPO_ROOT), "frontend", "public", "boot.js")
+    if os.path.isfile(pf):
+        return FileResponse(pf, media_type="application/javascript", headers={"Cache-Control": "public, max-age=3600, s-maxage=86400"})
+    return Response(status_code=404)
+
 
 @router.get("/favicon.svg", include_in_schema=False)
 async def favicon_svg():
