@@ -65,6 +65,7 @@ jobs:
             tests/venues \
             tests/audit/test_edition_isolation.py \
             tests/audit/test_deployment_scripts_are_sound.py \
+            tests/core/test_analytics_policy_and_csp.py \
             tests/core/test_app.py \
             tests/core/test_control_plane_router.py \
             tests/core/test_dependency_manifest_unchanged.py \

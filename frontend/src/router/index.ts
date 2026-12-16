@@ -3,6 +3,7 @@ import { useAuthStore } from '../stores/auth'
 import { useI18n } from '../composables/useI18n'
 import { allAdminItems } from '../config/nav'
 import { editionState } from '../config/edition'
+import { syncAnalyticsForRoute } from '../utils/analytics'
 
 /**
  * 路由表：path 与后端钉扎路由严格一致（SEO/CF 缓存/test_docs_images_route）。
@@ -73,7 +74,8 @@ const routes: RouteRecordRaw[] = [
 const router = createRouter({
   history: createWebHistory(),
   routes,
-  scrollBehavior() {
+  scrollBehavior(to) {
+    if (to.path === '/docs' && to.hash === '#security_okx') return { el: to.hash }
     return { top: 0 }
   },
 })
@@ -228,6 +230,7 @@ export function updateDocumentTitle(to = router.currentRoute.value) {
 
 router.afterEach((to) => {
   updateDocumentTitle(to)
+  syncAnalyticsForRoute(to.path)
   try {
     sessionStorage.removeItem('astra_chunk_reload_attempts')
   } catch {
