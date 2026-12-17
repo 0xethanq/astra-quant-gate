@@ -1,8 +1,8 @@
 # AstraQuant v9.2
 
-> Self-hosted AI quantitative trading terminal for Gate perpetual futures in demo or live mode.
+> Self-hosted AI quantitative trading terminal for Gate perpetual futures.
 
-AstraQuant combines a Vue 3 trading terminal, a FastAPI backend, an Gate V4 execution runtime, and a multi-agent Investment Council. Since v9.2.1, demo and live modes read the same 48 saved risk settings. Administrators can edit them in Strategy Config and preview changes proposed by the AI Assistant.
+AstraQuant combines a Vue 3 trading terminal, a FastAPI backend, an Gate V4 execution runtime, and a multi-agent Investment Council. Administrators can edit the 48 saved risk settings in Strategy Config and preview changes proposed by the AI Assistant.
 
 ## Public Pages
 
@@ -11,7 +11,7 @@ AstraQuant combines a Vue 3 trading terminal, a FastAPI backend, an Gate V4 exec
 - [Market Intelligence Feed (/news)](https://gate.astraquant.top/news): Real-time crypto market newsflow, macro catalysts, and AI sentiment impact scores.
 - [Quantitative Strategy Lab (/lab)](https://gate.astraquant.top/lab): Automated strategy review, multi-horizon replay, slippage/fee attribution, and evolution proposals.
 - [Trading Ledger (/history)](https://gate.astraquant.top/history): Closed trade ledger, PnL attribution, funding/commission breakdown, and daily equity curve.
-- [Setup and User Documentation](https://gate.astraquant.top/docs): Deployment, Gate demo and live setup, strategy configuration, and AI Assistant permissions.
+- [Setup and User Documentation](https://gate.astraquant.top/docs): Deployment, Gate account setup, strategy configuration, and AI Assistant permissions.
 
 ## Machine-Readable Endpoints
 

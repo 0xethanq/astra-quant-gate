@@ -22,7 +22,7 @@
 - **Gate V4 原生签名与行情链路**：HMAC-SHA512 请求直签（严格优先解析 `id_string` 防止大整数精度截断），原生集成 `contract_stats` 持仓量/多空比与 7 梯队微结构因子。
 - **V3 多 Playbook 与 62 项 Fail-Closed 物理风控**：默认启用 V3 多 Playbook 量化优先（Zero-Token Idle + AI 风险否决）与确定性 `quant_pure`，配套 6 标签策略中心（策略工作台/回测/影子沙箱、风控与委托、模型委员会、提示词、复盘记忆、时段任务）与 AI 助手 Diff 审批回滚。
 - **独立价格条件触发保护（Synthetic OCO）**：基于 `/api/v4/futures/usdt/price_orders` 管理止盈止损双腿，支持原生 `amend`、成交后瞬时补挂及平仓清理孤儿触发单。
-- **双钥极简接入与合规纯净模式**：仅需 `API Key + Secret Key`（无需 Passphrase），默认沙盒隔离；支持 `ASTRA_STRICT_PROMO_MODE=1` 一键隐藏推广区块。
+- **双钥极简接入与合规纯净模式**：仅需 `API Key + Secret Key`（无需 Passphrase）；支持 `ASTRA_STRICT_PROMO_MODE=1` 一键隐藏推广区块。
 
 ---
 
