@@ -21,7 +21,7 @@ def _venue_of(env: Any | None = None, venue: str | None = None) -> str:
     if venue:
         return str(venue).strip().lower()
     if env is not None and getattr(env, "venue", None):
-        return str(getattr(env, "venue")).strip().lower()
+        return str(env.venue).strip().lower()
     return get_edition().venue
 
 
