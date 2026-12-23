@@ -8,7 +8,7 @@
     </image:image>
   </url>
   <url>
-    <loc>https://gate.astraquant.top/factors</loc>
+    <loc>https://gate.astraquant.top/decisions</loc>
     <image:image>
       <image:loc>https://gate.astraquant.top/images/v920_decisions.png</image:loc>
     </image:image>
@@ -20,13 +20,13 @@
     </image:image>
   </url>
   <url>
-    <loc>https://gate.astraquant.top/lab</loc>
+    <loc>https://gate.astraquant.top/review</loc>
     <image:image>
       <image:loc>https://gate.astraquant.top/images/v920_review.png</image:loc>
     </image:image>
   </url>
   <url>
-    <loc>https://gate.astraquant.top/history</loc>
+    <loc>https://gate.astraquant.top/ledger</loc>
     <image:image>
       <image:loc>https://gate.astraquant.top/images/v920_ledger.png</image:loc>
     </image:image>

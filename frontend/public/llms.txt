@@ -7,10 +7,10 @@ AstraQuant combines a Vue 3 trading terminal, a FastAPI backend, an Gate V4 exec
 ## Public Pages
 
 - [Gate Trading Dashboard](https://gate.astraquant.top/): USDT perpetual futures charts, positions, and account metrics for the connected environment.
-- [AI Decisions & Factor Matrix (/factors)](https://gate.astraquant.top/factors): Multi-agent Investment Council verdicts, Chain-of-Thought trajectories, and quantitative factor radar.
+- [AI Decisions & Factor Matrix (/decisions)](https://gate.astraquant.top/decisions): Multi-agent Investment Council verdicts, Chain-of-Thought trajectories, and quantitative factor radar.
 - [Market Intelligence Feed (/news)](https://gate.astraquant.top/news): Real-time crypto market newsflow, macro catalysts, and AI sentiment impact scores.
-- [Quantitative Strategy Lab (/lab)](https://gate.astraquant.top/lab): Automated strategy review, multi-horizon replay, slippage/fee attribution, and evolution proposals.
-- [Trading Ledger (/history)](https://gate.astraquant.top/history): Closed trade ledger, PnL attribution, funding/commission breakdown, and daily equity curve.
+- [Quantitative Strategy Lab (/review)](https://gate.astraquant.top/review): Automated strategy review, multi-horizon replay, slippage/fee attribution, and evolution proposals.
+- [Trading Ledger (/ledger)](https://gate.astraquant.top/ledger): Closed trade ledger, PnL attribution, funding/commission breakdown, and daily equity curve.
 - [Setup and User Documentation](https://gate.astraquant.top/docs): Deployment, Gate account setup, strategy configuration, and AI Assistant permissions.
 
 ## Machine-Readable Endpoints
