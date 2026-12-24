@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { RefreshCw } from 'lucide-vue-next';
+import { Compass, ExternalLink, RefreshCw, Upload } from 'lucide-vue-next';
 import BaseTabs from '../../components/base/BaseTabs.vue';
 import BaseLoadingAnnounce from '../../components/base/BaseLoadingAnnounce.vue';
 import BaseSwitch from '../../components/base/BaseSwitch.vue';
@@ -9,6 +9,7 @@ import PageHeader from '../../components/admin/PageHeader.vue';
 import { useApi } from '../../composables/useApi';
 import { useI18n } from '../../composables/useI18n';
 import { useToast } from '../../composables/useToast';
+import { editionState } from '../../config/edition';
 import { useAuthStore } from '../../stores/auth';
 import StrategyRiskTab from './strategy/StrategyRiskTab.vue';
 import StrategyCouncilTab from './strategy/StrategyCouncilTab.vue';
@@ -16,6 +17,8 @@ import StrategyPromptTab from './strategy/StrategyPromptTab.vue';
 import StrategyEvolutionTab from './strategy/StrategyEvolutionTab.vue';
 import StrategyScheduleTab from './strategy/StrategyScheduleTab.vue';
 import StrategyWorkbenchTab from './strategy/StrategyWorkbenchTab.vue';
+import StrategyPackageImportModal from './strategy/StrategyPackageImportModal.vue';
+import StrategyHubCatalogDrawer from './strategy/StrategyHubCatalogDrawer.vue';
 import SharedSignalHubCard from '../../components/admin/SharedSignalHubCard.vue';
 import { buildAskAgentVersionQuery } from './strategy/workbenchLogic';
 
@@ -33,6 +36,13 @@ const activeTab = ref<StrategyTab>('workbench');
 const state = ref<Record<string, any> | null>(null);
 const loading = ref(true);
 const togglingPause = ref(false);
+const importModalOpen = ref(false);
+const importInitialUrl = ref('');
+const catalogDrawerOpen = ref(false);
+const hubRefreshTick = ref(0);
+const communityHubHref = computed(() =>
+  editionState.strict_promo_mode ? '' : String(editionState.community_url || '').trim(),
+);
 const swState = computed<Record<string, any>>(() => state.value?.strategy_workbench || {});
 const swActiveStrategy = computed<Record<string, any> | null>(() => swState.value?.active_strategy || null);
 const swOverridesCount = computed(() => Object.keys(swState.value?.account_risk_overrides || {}).length);
@@ -132,6 +142,17 @@ async function toggleGlobalPause(paused: boolean) {
   }
 }
 
+function openImportWithUrl(url: string) {
+  importInitialUrl.value = url;
+  importModalOpen.value = true;
+}
+
+async function onPackageImported() {
+  importInitialUrl.value = '';
+  hubRefreshTick.value += 1;
+  await loadState();
+}
+
 onMounted(loadState);
 </script>
 
@@ -152,6 +173,30 @@ onMounted(loadState);
               @update:modelValue="(allow: boolean) => toggleGlobalPause(!allow)"
             />
           </div>
+          <button type="button" class="btn btn-ghost btn-sm" @click="importInitialUrl = ''; importModalOpen = true">
+            <Upload :size="14" aria-hidden="true" />
+            <span>{{ t('admin.strategy.hubImportBtn') }}</span>
+          </button>
+          <button
+            v-if="communityHubHref"
+            type="button"
+            class="btn btn-ghost btn-sm"
+            @click="catalogDrawerOpen = true"
+          >
+            <Compass :size="14" aria-hidden="true" />
+            <span>{{ t('admin.strategy.hubCatalogBtn') }}</span>
+          </button>
+          <a
+            v-if="communityHubHref"
+            :href="communityHubHref"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="btn btn-ghost btn-sm"
+          >
+            <ExternalLink :size="14" aria-hidden="true" />
+            <span>{{ t('admin.strategy.hubOpenCommunity') }}</span>
+            <span class="sr-only"> ({{ t('common.opensInNewTab') }})</span>
+          </a>
           <button type="button" class="btn btn-ghost btn-sm" @click="loadState">
             <RefreshCw :size="14" :class="{ 'animate-spin shrink-0': loading }" />
             <span>{{ t('admin.strategy.refreshBtn') }}</span>
@@ -238,7 +283,12 @@ onMounted(loadState);
 
     <div id="st-panel-workbench" role="tabpanel" aria-labelledby="st-tab-workbench" tabindex="0"
       v-show="activeTab === 'workbench'">
-      <StrategyWorkbenchTab v-if="activeTab === 'workbench'" :isSuperadmin="auth.isSuperadmin" @changed="loadState" />
+      <StrategyWorkbenchTab
+        v-if="activeTab === 'workbench'"
+        :key="hubRefreshTick"
+        :isSuperadmin="auth.isSuperadmin"
+        @changed="loadState"
+      />
     </div>
     <div
       id="st-panel-risk"
@@ -285,6 +335,21 @@ onMounted(loadState);
     >
       <StrategyScheduleTab :state="state" :isSuperadmin="auth.isSuperadmin" @refresh="loadState" />
     </div>
+
+    <StrategyPackageImportModal
+      :open="importModalOpen"
+      :isSuperadmin="auth.isSuperadmin"
+      :initialUrl="importInitialUrl"
+      @close="importModalOpen = false"
+      @imported="onPackageImported"
+    />
+
+    <StrategyHubCatalogDrawer
+      :open="catalogDrawerOpen"
+      :isSuperadmin="auth.isSuperadmin"
+      @close="catalogDrawerOpen = false"
+      @select-url="openImportWithUrl"
+    />
   </div>
 </template>
 
