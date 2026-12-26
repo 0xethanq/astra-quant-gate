@@ -2,9 +2,9 @@
 
 # AstraQuant · Gate 专版
 
-**面向 Gate.io V4 USDT 永续合约的自托管 AI 量化决策与执行终端（`v1.1.3`）**
+**面向 Gate.io V4 USDT 永续合约的自托管 AI 量化决策与执行终端（`v1.5.0`）**
 
-[![Version](https://img.shields.io/badge/Version-v1.1.3_GA-FF5E2B?style=flat-square)](https://gate.astraquant.top/)
+[![Version-v1.5.0](https://img.shields.io/badge/Version-v1.5.0_GA-FF5E2B?style=flat-square)](https://gate.astraquant.top/)
 [![Exchange](https://img.shields.io/badge/Exchange-Gate_V4_API-2354E6?style=flat-square)](https://www.gatewebsite.com/share/MCHDBKYF)
 [![Python](https://img.shields.io/badge/Python-3.14-3776AB?style=flat-square&logo=python&logoColor=white)](https://python.org)
 [![Vue 3](https://img.shields.io/badge/Vue-3.5_+_Vite_8-4FC08D?style=flat-square&logo=vuedotjs&logoColor=white)](https://vuejs.org)
@@ -20,7 +20,7 @@
 **AstraQuant Gate 专版** 为 **Gate.io V4 USDT 本位永续合约**（`BTC_USDT`、`ETH_USDT`、`SOL_USDT` 等）独立打包，单所隔离零状态混淆：
 
 - **Gate V4 原生签名与行情链路**：HMAC-SHA512 请求直签（严格优先解析 `id_string` 防止大整数精度截断），原生集成 `contract_stats` 持仓量/多空比与 7 梯队微结构因子。
-- **V3 多 Playbook 与 62 项 Fail-Closed 物理风控**：默认启用 V3 多 Playbook 量化优先（Zero-Token Idle + AI 风险否决）与确定性 `quant_pure`，配套 6 标签策略中心（策略工作台/回测/影子沙箱、风控与委托、模型委员会、提示词、复盘记忆、时段任务）与 AI 助手 Diff 审批回滚。
+- **V3 多 Playbook 与 62 项 Fail-Closed 物理风控**：默认启用 V3 多 Playbook 量化优先（Zero-Token Idle + AI 风险否决）与确定性 `quant_pure`，配套 8 标签策略中心（策略工作台/回测/影子沙箱、因子库、策略广场、风控与委托、模型委员会、提示词、复盘记忆、时段任务）与 AI 助手 Diff 审批回滚。
 - **独立价格条件触发保护（Synthetic OCO）**：基于 `/api/v4/futures/usdt/price_orders` 管理止盈止损双腿，支持原生 `amend`、成交后瞬时补挂及平仓清理孤儿触发单。
 - **双钥极简接入与合规纯净模式**：仅需 `API Key + Secret Key`（无需 Passphrase）；支持 `ASTRA_STRICT_PROMO_MODE=1` 一键隐藏推广区块。
 
@@ -31,8 +31,8 @@
 从 [Gate 稳定版清单](https://astraquant.top/updates/v1/gate/stable.json) 获取锁定 `tag` 与 `commit`：
 
 ```bash
-TAG=v1.1.3
-COMMIT=清单中的完整提交SHA
+TAG='清单中的标签'
+COMMIT='清单中的完整提交SHA'
 git clone --branch "$TAG" --single-branch https://github.com/0xethanq/astra-quant-gate.git &&
   cd astra-quant-gate && test "$(git rev-parse HEAD)" = "$COMMIT" || exit 1
 
@@ -41,6 +41,8 @@ chmod 600 backend/.env
 # 首次启动前设置唯一的 ASTRA_ADMIN_TOKEN、LLM Key 与 Gate 双钥（无需 Passphrase）
 ASTRA_BUILD_REVISION="$(git rev-parse HEAD)" docker compose up -d --build
 ```
+
+[1.5.0 正式版功能与升级说明](backend/docs/INSIGHTS.md)
 
 宿主机升级流程见 [稳定版发布与宿主机升级](backend/docs/STABLE_RELEASES.md)。
 

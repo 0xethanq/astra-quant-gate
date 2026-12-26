@@ -87,6 +87,8 @@ jobs:
             tests/ops/test_backup_methods.py \
             tests/ops/test_custom_system_api.py \
             tests/ops/test_control_plane_v2_api.py \
+            tests/ops/test_gateway_liveness.py \
+            tests/ops/test_insights.py \
             tests/llm/test_llm_model_health.py \
             tests/llm/test_llm_multi_provider.py \
             tests/llm/test_llm_resilience.py \
