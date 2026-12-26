@@ -71,6 +71,7 @@ export interface PackageInspectionReport {
   };
   canonical_sha256?: string;
   integrity_valid?: boolean;
+  signature_status?: 'unsigned' | 'verified' | 'rejected';
   errors: string[];
   warnings: string[];
   compatibility: {
@@ -103,6 +104,7 @@ export interface PackageInspectionReport {
     mode?: string | null;
     veto_mode?: string | null;
     has_rules?: boolean;
+    has_custom_instruction?: boolean;
     has_embedded_prompt?: boolean;
     has_embedded_council?: boolean;
     prompt_texts_count?: number;

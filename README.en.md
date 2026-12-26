@@ -2,9 +2,9 @@
 
 # AstraQuant · Gate Edition
 
-**Self-hosted 24/7 Gate.io V4 USDT-M perpetuals AI quant terminal (`v1.0.8 GA`)**
+**Self-hosted 24/7 Gate.io V4 USDT-M perpetuals AI quant terminal (`v1.1.3`)**
 
-[![Version](https://img.shields.io/badge/Version-v1.0.8_GA-FF5E2B?style=flat-square)](https://gate.astraquant.top/)
+[![Version](https://img.shields.io/badge/Version-v1.1.3_GA-FF5E2B?style=flat-square)](https://gate.astraquant.top/)
 [![Exchange](https://img.shields.io/badge/Exchange-Gate_V4_API-2354E6?style=flat-square)](https://www.gate.com/share/MCHDBKYF)
 [![Python](https://img.shields.io/badge/Python-3.14-3776AB?style=flat-square&logo=python&logoColor=white)](https://python.org)
 [![Vue 3](https://img.shields.io/badge/Vue-3.5_+_Vite_8-4FC08D?style=flat-square&logo=vuedotjs&logoColor=white)](https://vuejs.org)
@@ -31,7 +31,7 @@
 Fetch the pinned `tag` and `commit` from the [Gate stable manifest](https://astraquant.top/updates/v1/gate/stable.json):
 
 ```bash
-TAG=v1.0.8
+TAG=v1.1.3
 COMMIT=full_commit_from_manifest
 git clone --branch "$TAG" --single-branch https://github.com/0xethanq/astra-quant-gate.git &&
   cd astra-quant-gate && test "$(git rev-parse HEAD)" = "$COMMIT" || exit 1

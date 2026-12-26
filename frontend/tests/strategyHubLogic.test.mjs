@@ -23,6 +23,16 @@ test('StrategyWorkbenchTab integrates FactorComposerPanel and StrategyPackageExp
   assert.match(src, /hubExportBtn/);
 });
 
+test('the retry button reopens the imported candidate only after a successful load', () => {
+  const src = readFileSync(path.join(SRC, 'views/admin/strategy/StrategyWorkbenchTab.vue'), 'utf8');
+  assert.match(src, /onMounted\(initializeWorkbench\)/);
+  assert.match(src, /@click="initializeWorkbench"/);
+  assert.ok(src.includes('workbenchImportMissing') && src.indexOf('workbenchImportMissing') < src.indexOf('state.value = wb'));
+  const init = src.split('async function initializeWorkbench()')[1].split('onMounted(')[0];
+  assert.match(init, /await perform\(load\);\s+if \(!mounted \|\| !state.value\) return;/);
+  assert.match(init, /selected.value = props.importedVersion;\s+diffDrawerOpen.value = true;/);
+});
+
 test('strategyHubLogic exports pure rule and JSON parsing helpers', () => {
   const src = readFileSync(path.join(SRC, 'views/admin/strategy/strategyHubLogic.ts'), 'utf8');
   assert.match(src, /export function buildRulesFromDraft/);
@@ -44,4 +54,33 @@ test('zh and en strategy locales stay aligned for hub and factor keys', () => {
     assert.ok(zh.includes(`${key}:`), `zh locale missing ${key}`);
     assert.ok(en.includes(`${key}:`), `en locale missing ${key}`);
   }
+});
+
+test('favorite action is inside the loaded workbench beside the version review', () => {
+  const src = readFileSync(path.join(SRC, 'views/admin/strategy/StrategyWorkbenchTab.vue'), 'utf8');
+  const section = src.split('<section v-if="state"')[1].split('</section>')[0];
+  assert.match(section, /toggleFavorite\(chosen.id\)/);
+  assert.match(section, /chosen.source_meta.signature_status/);
+});
+
+test('community links preflight on first mount and replacement without importing', async () => {
+  const { nextTick, reactive, watch } = await import('vue');
+  const { runInNewContext } = await import('node:vm');
+  const src = readFileSync(path.join(SRC, 'views/admin/strategy/StrategyPackageImportModal.vue'), 'utf8');
+  const setup = src.slice(src.indexOf('let inspectionId'), src.indexOf('const canImport'));
+  const props = reactive({ open: true, initialUrl: 'https://example.org/one' });
+  const remoteUrl = {};
+  const inspected = [];
+  const stop = runInNewContext(setup, {
+    watch, props, remoteUrl, inspectFromUrl: () => inspected.push(remoteUrl.value),
+    inspecting: {}, rawText: {}, origin: {}, parseError: {}, report: {}, nameOverride: {},
+    applyAdvisoryRisk: {}, localizeSymbols: {}, importEmbeddedPrompt: {}, importEmbeddedCouncil: {},
+  });
+  props.initialUrl = 'https://example.org/two';
+  await nextTick();
+  props.open = false;
+  props.initialUrl = 'https://example.org/closed';
+  await nextTick();
+  stop();
+  assert.deepEqual(inspected, ['https://example.org/one', 'https://example.org/two']);
 });

@@ -36,6 +36,7 @@ import BaseLoadingAnnounce from '../../components/base/BaseLoadingAnnounce.vue';
 import BaseEmpty from '../../components/base/BaseEmpty.vue';
 import BaseTabs from '../../components/base/BaseTabs.vue';
 import BaseDrawer from '../../components/base/BaseDrawer.vue';
+import DecisionMarket from './strategy/DecisionMarket.vue';
 import AuditPage from './AuditPage.vue';
 
 const { t } = useI18n();
@@ -215,11 +216,26 @@ interface DecisionItem {
 const decisionsList = ref<DecisionItem[]>([]);
 const decisionsLoading = ref(false);
 const decisionsError = ref('');
+const gateReview = ref<{ stage: string | null; code: string | null; today: number; yesterday: number; week: number; last_week: number }[]>([]);
 const traceCycles = ref<Record<string, any>[]>([]);
 const opportunityFunnel = ref<Record<string, any> | null>(null);
 const traceDrawerOpen = ref(false);
 const traceDetailLoading = ref(false);
+const executionByIntent = computed(() => {
+  const states = new Map<string, string[]>();
+  for (const order of selectedCycleTrace.value?.orders || []) {
+    if (!order.intent_id || !order.state) continue;
+    const entries = states.get(order.intent_id) ?? [];
+    entries.push(order.state);
+    states.set(order.intent_id, entries);
+  }
+  return states;
+});
 const selectedCycleTrace = ref<Record<string, any> | null>(null);
+const traceSymbols = computed(() => {
+  const items = selectedCycleTrace.value?.items || [];
+  return [...new Set<string>(items.map((item: { inst_id: string }) => item.inst_id).filter(Boolean))];
+});
 let traceRequest = 0;
 const decisionActionFilter = ref<'all' | 'BUY' | 'SELL' | 'WAIT'>('all');
 const decisionSearch = ref('');
@@ -245,6 +261,7 @@ async function fetchDecisions() {
     } else {
       decisionsError.value = rtRes.reason?.message || 'load error';
     }
+    gateReview.value = trRes.status === 'fulfilled' ? trRes.value?.gate_review ?? [] : [];
     if (trRes.status === 'fulfilled') {
       traceCycles.value = Array.isArray(trRes.value?.cycles) ? trRes.value.cycles : [];
     }
@@ -901,6 +918,19 @@ onMounted(() => {
         <h2 class="card-title">{{ t('admin.decisions.traceCyclesTitle') }}</h2>
         <span class="badge mono num">{{ traceCycles.length }}</span>
       </header>
+      <details v-if="gateReview.length" class="p-4 overflow-x-auto">
+        <summary>{{ t('admin.decisions.gateReview') }}</summary>
+        <table class="table" :aria-label="t('admin.decisions.gateReview')">
+          <thead><tr>
+            <th scope="col">{{ t('admin.decisions.traceRejectReason') }}</th>
+            <th v-for="period in ['today','yesterday','week','last_week']" :key="period" scope="col">{{ t(`dash.ledger.periods.${period}`) }}</th>
+          </tr></thead>
+          <tbody><tr v-for="row in gateReview" :key="JSON.stringify([row.stage, row.code])">
+            <th scope="row">{{ row.stage || '—' }} · {{ row.code || '—' }}</th>
+            <td>{{ row.today }}</td><td>{{ row.yesterday }}</td><td>{{ row.week }}</td><td>{{ row.last_week }}</td>
+          </tr></tbody>
+        </table>
+      </details>
       <div v-if="traceCycles.length" class="p-4 overflow-x-auto">
         <table class="table" :aria-label="t('admin.decisions.traceCyclesTitle')">
           <thead>
@@ -1006,6 +1036,8 @@ onMounted(() => {
           </div>
         </div>
 
+        <DecisionMarket v-if="traceSymbols.length" :key="selectedCycleTrace.cycle.cycle_id"
+          :cycle-id="selectedCycleTrace.cycle.cycle_id" :symbols="traceSymbols" :positions="selectedCycleTrace.positions || []" />
         <div v-if="(selectedCycleTrace.items || []).length" class="space-y-2 overflow-x-auto">
           <h4 class="text-xs font-semibold">{{ t('admin.decisions.traceItemsTitle', undefined, { count: selectedCycleTrace.items.length }) }}</h4>
           <table class="table" :aria-label="t('admin.decisions.traceItemsTitle', undefined, { count: selectedCycleTrace.items.length })">
@@ -1014,7 +1046,11 @@ onMounted(() => {
                 <th scope="col">Symbol</th>
                 <th scope="col">Action</th>
                 <th scope="col">Setup</th>
+                <th scope="col">{{ t('admin.decisions.traceRegime') }}</th>
+                <th scope="col">{{ t('admin.decisions.traceConfidencePair') }}</th>
                 <th scope="col">Net R:R</th>
+                <th scope="col">{{ t('admin.decisions.traceVotes') }}</th>
+                <th scope="col">{{ t('admin.decisions.traceExecution') }}</th>
                 <th scope="col">{{ t('admin.decisions.traceRejectReason') }}</th>
                 <th scope="col">{{ t('admin.decisions.traceEvidenceRefs') }}</th>
                 <th scope="col">{{ t('admin.decisions.traceThesis') }}</th>
@@ -1025,8 +1061,17 @@ onMounted(() => {
                 <th scope="row" class="mono">{{ it.inst_id }}</th>
                 <td class="mono">{{ it.action }}</td>
                 <td class="mono">{{ it.setup_type || it.execution_style || '—' }}</td>
+                <td>{{ it.regime_label || '—' }}</td>
+                <td class="mono num">{{ it.confidence ?? '—' }} / {{ it.calibrated_confidence ?? '—' }}</td>
                 <td class="mono num">{{ it.net_rr_after_cost ?? '—' }}</td>
-                <td>{{ it.reject_reason || it.status || '—' }}</td>
+                <td>
+                  <span v-if="it.conflict_analysis?.seat_votes">
+                    {{ it.conflict_analysis.seat_votes.BUY_LONG }} / {{ it.conflict_analysis.seat_votes.SELL_SHORT }} / {{ it.conflict_analysis.seat_votes.WAIT }}
+                  </span>
+                  <span v-else>{{ it.conflict_analysis?.veto || t('admin.decisions.traceAbsent') }}</span>
+                </td>
+                <td>{{ executionByIntent.get(it.intent_id)?.join(' · ') || t('admin.decisions.traceAbsent') }}</td>
+                <td>{{ [it.reject_stage, it.reject_code, it.reject_detail].filter(Boolean).join(' · ') || it.reject_reason || it.status || '—' }}</td>
                 <td class="mono text-3xs">
                   <div v-if="Array.isArray(it.evidence_refs) && it.evidence_refs.length" class="flex flex-wrap gap-1">
                     <span v-for="eref in it.evidence_refs" :key="eref" class="badge">{{ eref }}</span>
@@ -1091,6 +1136,16 @@ onMounted(() => {
       </div>
 
       <template v-if="selectedCycleTrace?.cycle" #footer>
+        <RouterLink
+          v-if="selectedCycleTrace.cycle.strategy_version_id && selectedCycleTrace.cycle.as_of_ms"
+          :to="{ path: '/admin/strategy', query: {
+            cycle_version: selectedCycleTrace.cycle.strategy_version_id,
+            cycle_at: String(selectedCycleTrace.cycle.as_of_ms),
+          } }"
+          class="btn btn-ghost btn-sm"
+        >
+          {{ t('admin.decisions.traceReplay') }}
+        </RouterLink>
         <RouterLink
           :to="{ path: '/admin/agent', query: { cycle_id: selectedCycleTrace.cycle.cycle_id } }"
           class="btn btn-primary btn-sm"

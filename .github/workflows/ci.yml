@@ -69,6 +69,7 @@ jobs:
             tests/core/test_app.py \
             tests/core/test_control_plane_router.py \
             tests/core/test_dependency_manifest_unchanged.py \
+            tests/core/test_strategy_review_lifecycle.py \
             tests/core/test_docs_images_route.py \
             tests/core/test_public_ledger_api.py \
             tests/core/test_router_auth.py \

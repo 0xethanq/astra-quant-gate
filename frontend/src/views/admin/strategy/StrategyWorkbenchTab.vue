@@ -7,7 +7,8 @@ import { useConfirm } from '../../../composables/useConfirm';
 import { useI18n } from '../../../composables/useI18n';
 import { useTimezone } from '../../../composables/useTimezone';
 import { useToast } from '../../../composables/useToast';
-import { fmtDate, fmtDateTime } from '../../../utils/format';
+import { fmtDateTime } from '../../../utils/format';
+import StrategyReviewPanel from './StrategyReviewPanel.vue';
 import WorkbenchDiffDrawer from './WorkbenchDiffDrawer.vue';
 import WorkbenchReplayDrawer from './WorkbenchReplayDrawer.vue';
 import FactorComposerPanel from './FactorComposerPanel.vue';
@@ -16,13 +17,21 @@ import { formatRulesSummary, type PackageKind, type StrategyRules } from './stra
 import {
   buildAskAgentVersionQuery,
   extractEquitySeries,
+  favoritesFirst,
+  matchesReplay,
   formatSignedNumber,
   formatSignedPct,
   formatSignedR,
   parseRiskOverridesInput,
   playbookStateBadgeClass,
   replayArmKey,
+  regimeRows,
+  replayWindow,
+  utcReplayDay,
   shadowArmStatusClass,
+  improvementDraft,
+  type RecordedReview,
+  type StrategyReview,
   type ReplayNewsMode,
   type AccountRiskOverridesPayload,
   type FeatureGraduationReport,
@@ -37,8 +46,8 @@ import {
   type WorkbenchPayload,
 } from './workbenchLogic';
 
-const props = defineProps<{ isSuperadmin: boolean }>();
-const emit = defineEmits<{ (e: 'changed'): void }>();
+const props = defineProps<{ isSuperadmin: boolean; importedVersion?: string }>();
+const emit = defineEmits<{ (e: 'changed'): void; (e: 'import-reviewed'): void }>();
 
 const { api } = useApi();
 const { ask } = useConfirm();
@@ -92,17 +101,10 @@ const requireMark = ref(false);
 const replayComparison = computed(() => replayNews.value === 'compare' ? '' : compare.value);
 const symbols = ref('');
 const rollbackStepsCount = ref(1);
-const { activeTz, serverBusinessTz } = useTimezone();
-const today = Date.now();
-const start = ref(fmtDate(today - 86_400_000, serverBusinessTz.value));
-const end = ref(fmtDate(today, serverBusinessTz.value));
-const startTouched = ref(false);
-const endTouched = ref(false);
-watch(serverBusinessTz, (tz) => {
-  const now = Date.now();
-  if (!startTouched.value) start.value = fmtDate(now - 86_400_000, tz);
-  if (!endTouched.value) end.value = fmtDate(now, tz);
-});
+const { activeTz } = useTimezone();
+const lastClosedDay = utcReplayDay(Date.now() - 86_400_000);
+const start = ref(lastClosedDay.start);
+const end = ref(lastClosedDay.end);
 
 const diffDrawerOpen = ref(false);
 const replayDrawerOpen = ref(false);
@@ -113,7 +115,29 @@ const runningGoldenId = ref('');
 
 const active = computed(() => state.value?.versions.find((version) => version.id === state.value?.active_version));
 const chosen = computed(() => state.value?.versions.find((version) => version.id === selected.value));
+const favoriteIds = ref<string[]>([]);
+const versionOptions = computed(() => favoritesFirst(state.value?.versions || [], favoriteIds.value));
+const favoriteKey = computed(() => `astra.strategy.favorites.${state.value?.account_scope || ''}`);
+watch(favoriteKey, key => {
+  try {
+    const stored: unknown = JSON.parse(localStorage.getItem(key) || '[]');
+    favoriteIds.value = Array.isArray(stored) ? stored.filter(id => typeof id === 'string') : [];
+  } catch (err) {
+    favoriteIds.value = [];
+    toast.err(t('admin.strategy.actionFailed', undefined, { msg: String(err) }));
+  }
+});
+function toggleFavorite(id: string) {
+  const next = favoriteIds.value.includes(id) ? favoriteIds.value.filter(v => v !== id) : [...favoriteIds.value, id];
+  try {
+    localStorage.setItem(favoriteKey.value, JSON.stringify(next));
+    favoriteIds.value = next;
+  } catch (err) {
+    toast.err(t('admin.strategy.actionFailed', undefined, { msg: String(err) }));
+  }
+}
 const comparisons = computed(() => state.value?.versions.filter((version) => version.id !== selected.value) || []);
+const regimeMatrix = computed(() => regimeRows(job.value?.report?.arms || []));
 const showsGuardCount = computed(() => job.value?.report?.arms.some((arm) => arm.decisions.entry_guard_blocked !== undefined));
 const historyEntries = computed(() => state.value?.activation_history || []);
 const rollbackVersionIds = computed(() => state.value?.rollback_version_ids || []);
@@ -134,7 +158,18 @@ async function load() {
       api(`${root}/opportunity-funnel`).catch(() => null) as Promise<OpportunityFunnelReport | null>,
       api(`${root}/what-if-exits`).catch(() => null) as Promise<WhatIfExitReport | null>,
     ]);
+    if (!mounted) return;
+    if (props.importedVersion && !wb.versions.some(v => v.id === props.importedVersion)) {
+      throw new Error(t('admin.strategy.workbenchImportMissing'));
+    }
     loadError.value = '';
+    if (state.value?.account_scope !== wb.account_scope) {
+      clearTimeout(poll);
+      job.value = undefined;
+      replayDrawerOpen.value = false;
+      replayDrawerAttribution.value = null;
+      replayDrawerRawArms.value = [];
+    }
     state.value = wb;
     accountRiskState.value = ovr;
     parityAudit.value = parityRes?.audit || null;
@@ -169,6 +204,21 @@ async function perform(action: () => Promise<void>) {
   } finally {
     busy.value = false;
   }
+}
+
+async function draftFromReview(review: RecordedReview) {
+  const snapshot = state.value;
+  if (!props.isSuperadmin || !snapshot || busy.value) return;
+  const objective = review.gaps.length ? 'draftFillGaps' : 'draftTestRisk';
+  const draft = improvementDraft(review, snapshot, t(`admin.strategy.${objective}`));
+  if (!draft) return toast.err(t('admin.strategy.reviewError'));
+  if (!await ask({ title: t('admin.strategy.draftFromReview'), desc: t('admin.strategy.draftScope') })) return;
+  if (!mounted || !props.isSuperadmin || snapshot !== state.value || busy.value) return;
+  name.value = draft.name;
+  parentVersionId.value = draft.parent;
+  draftMode.value = draft.mode;
+  hypothesis.value = draft.hypothesis;
+  document.getElementById('strategy-hypothesis')?.focus();
 }
 
 function saveVersion() {
@@ -224,24 +274,35 @@ function handleApplyFactorRules(rules: StrategyRules) {
   draftRules.value = rules;
 }
 
-async function activate(versionId: string) {
-  if (!props.isSuperadmin || !state.value) return;
-  const expected = state.value.active_version;
-  const accountScope = state.value.account_scope;
-  const version = state.value.versions.find((entry) => entry.id === versionId);
-  if (!version || version.read_only_benchmark) return;
-  if (!await ask({
-    title: t('admin.strategy.workbenchPublish'),
-    desc: t('admin.strategy.workbenchConfirm', undefined, {
-      name: version.name,
-      mode: state.value.account_mode.toUpperCase(),
-    }),
-    okText: t('admin.strategy.workbenchPublish'),
-  })) return;
+async function activate(review: StrategyReview) {
+  if (!props.isSuperadmin || !state.value || !chosen.value || chosen.value.read_only_benchmark) return;
+  const expected = review.baseline?.id ?? null;
+  const versionId = review.candidate.id;
+  const accountScope = review.account_scope;
+  const mode = state.value.account_mode.toUpperCase();
   await perform(async () => {
+    const summary = [t('admin.strategy.workbenchConfirm', undefined, { name: review.candidate.name, mode }), accountScope];
+    if (review.diff) {
+      summary.push(t('admin.strategy.workbenchReviewChanges', undefined, {
+        fields: review.diff.field_diffs.map(row => row.field).join(', ') || '—',
+        risks: review.diff.risk_diffs.map(row => row.key).join(', ') || '—',
+        lines: review.diff.summary.prompt_diff_lines,
+      }));
+    }
+    summary.push(...review.gaps.map(gap => t(`admin.strategy.reviewGaps.${gap}`)));
+    if (!await ask({
+      title: t('admin.strategy.workbenchPublish'),
+      desc: summary.join(' '),
+      okText: t('admin.strategy.workbenchPublish'),
+    })) return;
+    if (!mounted || selected.value !== versionId || state.value?.account_scope !== accountScope
+        || state.value.active_version !== expected) throw new Error(t('admin.strategy.reviewError'));
     await api(`${root}/activation`, {
       method: 'POST',
-      body: JSON.stringify({ expected_version: expected, version_id: versionId, account_scope: accountScope }),
+      body: JSON.stringify({
+        expected_version: expected, version_id: versionId, account_scope: accountScope,
+        review_id: review.review_id, job_id: review.job_id,
+      }),
     });
     await load();
     emit('changed');
@@ -315,7 +376,9 @@ async function pollReplayJob(jobId: string) {
   if (pollingJob.value) return;
   pollingJob.value = true;
   try {
-    job.value = await api(`${root}/replays/${jobId}`) as ReplayJob;
+    const next = await api<ReplayJob>(`${root}/replays/${jobId}`);
+    if (!mounted || !matchesReplay(next, jobId, state.value?.account_scope)) return;
+    job.value = next;
     if (mounted && job.value.status === 'running') {
       poll = setTimeout(() => void pollReplayJob(jobId), 3000);
     }
@@ -330,12 +393,25 @@ async function inspect(jobId: string) {
   await pollReplayJob(jobId);
 }
 
+async function confirmModelRun(title: string, ids: string[]) {
+  const snapshot = state.value;
+  if (!snapshot || !ids.length) return false;
+  if (ids.every(id => snapshot.versions.some(v => v.id === id && v.mode === 'quant_pure'))) return true;
+  const accepted = await ask({
+    title, desc: [snapshot.account_scope, ...ids, t('admin.strategy.modelCostConfirm')].join(' · '),
+  });
+  return accepted && mounted && state.value === snapshot && selected.value === ids[0];
+}
+
 function startReplay() {
   return perform(async () => {
+    const ids = [selected.value, replayComparison.value].filter(Boolean);
+    if (!await confirmModelRun(t('admin.strategy.workbenchBacktest'), ids)
+        || (ids[1] ?? '') !== replayComparison.value) return;
     const result = await api(`${root}/replays`, {
       method: 'POST',
       body: JSON.stringify({
-        version_ids: [selected.value, replayComparison.value].filter(Boolean),
+        version_ids: ids,
         news_events: replayNews.value,
         symbols: symbols.value.split(/[,\s]+/).filter(Boolean),
         start: start.value,
@@ -409,10 +485,12 @@ function updatePlaybookState(playbook: string, targetState: string) {
 
 function openReplayAttribution(jobId: string) {
   return perform(async () => {
+    const scope = state.value?.account_scope;
     const attr = await api(`${root}/replays/${jobId}/attribution`) as ReplayAttributionPayload;
+    if (!mounted || !scope || scope !== state.value?.account_scope) return;
     replayDrawerTitle.value = t('admin.strategy.workbenchAttributionTitle', undefined, { id: jobId.slice(0, 8) });
     replayDrawerAttribution.value = attr;
-    replayDrawerRawArms.value = job.value?.report?.arms || [];
+    replayDrawerRawArms.value = matchesReplay(job.value, jobId, scope) ? job.value.report?.arms || [] : [];
     replayDrawerOpen.value = true;
   });
 }
@@ -437,6 +515,7 @@ function runGoldenCompare(scenarioId: string) {
 function startShadow() {
   return perform(async () => {
     if (!props.isSuperadmin || !selected.value || !state.value) return;
+    if (!await confirmModelRun(t('admin.strategy.workbenchShadowTitle'), [selected.value])) return;
     await api(`${root}/shadow/start`, {
       method: 'POST',
       body: JSON.stringify({
@@ -464,6 +543,7 @@ function stopShadow() {
 function startShadowArmNow() {
   return perform(async () => {
     if (!props.isSuperadmin || !selected.value || !state.value) return;
+    if (!await confirmModelRun(t('admin.strategy.workbenchShadowTitle'), [selected.value])) return;
     await api(`${root}/shadow/arms`, {
       method: 'POST',
       body: JSON.stringify({
@@ -530,13 +610,34 @@ function applyWhatIfToDraft(policy: string) {
 }
 
 const route = useRoute();
-onMounted(async () => {
+async function initializeWorkbench() {
   await perform(load);
+  if (!mounted || !state.value) return;
+  if (props.importedVersion) {
+    selected.value = props.importedVersion;
+    diffDrawerOpen.value = true;
+    emit('import-reviewed');
+    return;
+  }
+  if (route.query.cycle_at !== undefined) {
+    const window = replayWindow(route.query.cycle_version, route.query.cycle_at, state.value?.versions || []);
+    if (!window) {
+      selected.value = '';
+      toast.err(t('admin.strategy.workbenchMissingCycle'));
+      return;
+    }
+    selected.value = window.version;
+    start.value = window.start;
+    end.value = window.end;
+    document.getElementById('strategy-replay')?.scrollIntoView();
+    return;
+  }
   const replay = route.query.replay;
   if (typeof replay === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(replay)) {
     await openReplayAttribution(replay);
   }
-});
+}
+onMounted(initializeWorkbench);
 onUnmounted(() => {
   mounted = false;
   clearTimeout(poll);
@@ -548,7 +649,7 @@ onUnmounted(() => {
     <section v-if="!state && loadError" class="card workshop-panel" role="alert">
       <p>{{ t('admin.strategy.actionFailed', undefined, { msg: loadError }) }}</p>
       <div class="workshop-actions">
-        <button type="button" class="btn btn-ghost btn-sm" :disabled="busy" @click="perform(load)">
+        <button type="button" class="btn btn-ghost btn-sm" :disabled="busy" @click="initializeWorkbench">
           {{ t('common.retry') }}
         </button>
       </div>
@@ -580,18 +681,29 @@ onUnmounted(() => {
         <p v-if="active?.hypothesis" class="workshop-muted">{{ active.hypothesis }}</p>
       </div>
 
+      <div class="workshop-actions">
+        <a href="#strategy-replay" class="btn btn-ghost btn-sm">{{ t('admin.strategy.workbenchBacktest') }}</a>
+        <a href="#strategy-shadow" class="btn btn-ghost btn-sm">{{ t('admin.strategy.workbenchShadowTitle') }}</a>
+        <RouterLink v-if="chosen" class="btn btn-ghost btn-sm"
+          :to="{ path: '/admin/agent', query: { prompt: t('admin.strategy.hubResearchDraft', undefined, { id: chosen.id }) } }">
+          {{ t('admin.strategy.hubResearchReview') }}
+        </RouterLink>
+      </div>
       <label class="workshop-field">
         {{ t('admin.strategy.workbenchVersion') }}
         <select v-model="selected" class="field" :aria-label="t('admin.strategy.workbenchVersion')">
           <option value="">{{ t('admin.strategy.workbenchSelect') }}</option>
-          <option v-for="version in state.versions" :key="version.id" :value="version.id">
-            {{ version.name }} · {{ t(`admin.strategy.workbenchMode.${version.mode}`) }} · {{ version.id.slice(0, 8) }}
+          <option v-for="version in versionOptions" :key="version.id" :value="version.id">
+            {{ favoriteIds.includes(version.id) ? '★ ' : '' }}{{ version.name }} · {{ t(`admin.strategy.workbenchMode.${version.mode}`) }} · {{ version.id.slice(0, 8) }}
             {{ version.read_only_benchmark ? ` · ${t('admin.strategy.workbenchBenchmarkBadge')}` : '' }}
           </option>
         </select>
       </label>
 
       <div class="workshop-actions">
+        <button v-if="chosen" type="button" class="btn btn-ghost btn-sm" :aria-pressed="favoriteIds.includes(chosen.id)" @click="toggleFavorite(chosen.id)">
+          {{ t(favoriteIds.includes(chosen.id) ? 'admin.strategy.hubUnfavorite' : 'admin.strategy.hubFavorite') }}
+        </button>
         <button type="button" class="btn btn-ghost btn-sm" :disabled="!selected" @click="diffDrawerOpen = true">
           {{ t('admin.strategy.workbenchInspectDiff') }}
         </button>
@@ -605,6 +717,10 @@ onUnmounted(() => {
         </button>
         <span v-if="chosen?.source_meta?.package_id" class="badge mono">
           {{ t('admin.strategy.hubSourceBadge', undefined, { id: chosen.source_meta.package_id, ver: chosen.source_meta.package_version || '1.0.0' }) }}
+          · {{ chosen.source_meta.author_name }}
+          <span v-if="chosen.source_meta.signature_status">
+            {{ t(`admin.strategy.hubSignature.${chosen.source_meta.signature_status}`) }}
+          </span>
         </span>
         <RouterLink
           v-if="selected"
@@ -614,9 +730,6 @@ onUnmounted(() => {
           {{ t('admin.strategy.workbenchAskAgent') }}
         </RouterLink>
         <template v-if="isSuperadmin">
-          <button type="button" class="btn btn-primary btn-sm" :disabled="busy || !chosen || chosen.read_only_benchmark || chosen.id === state.active_version" @click="activate(selected)">
-            {{ t('admin.strategy.workbenchPublish') }}
-          </button>
           <div v-if="rollbackVersionIds.length" class="workshop-rollback-row">
             <select v-model.number="rollbackStepsCount" class="field" :aria-label="t('admin.strategy.workbenchRollbackSteps')">
               <option v-for="idx in rollbackVersionIds.length" :key="idx" :value="idx">
@@ -630,12 +743,26 @@ onUnmounted(() => {
         </template>
       </div>
 
+      <StrategyReviewPanel
+        v-if="chosen && !chosen.read_only_benchmark && chosen.id !== state.active_version"
+        :key="state.account_scope + '/' + chosen.id"
+        :state="state" :candidate="chosen.id" :busy="busy" :can-publish="isSuperadmin" @refresh="perform(load)" @publish="activate"
+      />
+
       <div v-if="historyEntries.length" class="workshop-history">
         <span class="workshop-muted">{{ t('admin.strategy.workbenchRollbackHistoryTitle') }}</span>
         <div class="workshop-history-list">
-          <div v-for="(entry, idx) in historyEntries.slice(0, 5)" :key="`${entry.at}-${idx}`" class="workshop-history-row mono">
+          <div v-for="(entry, idx) in historyEntries" :key="`${entry.at}-${idx}`" class="workshop-history-row mono">
             <span>{{ entry.action || 'activate' }} · {{ entry.from_version ? entry.from_version.slice(0, 8) : 'default' }} -> {{ entry.to_version ? entry.to_version.slice(0, 8) : 'default' }}</span>
-            <span class="workshop-muted">{{ fmtDateTime(entry.at, activeTz) }}</span>
+            <span class="workshop-muted">{{ fmtDateTime(entry.at, activeTz) }} · {{ entry.actor || '—' }}</span>
+            <details v-if="entry.review" class="w-full min-w-0">
+              <summary>{{ t('admin.strategy.reviewRecord') }}</summary>
+              <StrategyReviewPanel :state="state" :candidate="entry.review.candidate.id" :recorded="entry.review" />
+              <button v-if="isSuperadmin" type="button" class="btn btn-ghost" :disabled="busy" @click="draftFromReview(entry.review)">
+                {{ t('admin.strategy.draftFromReview') }}
+              </button>
+            </details>
+            <span v-else class="workshop-muted">{{ t('admin.strategy.reviewNotRecorded') }}</span>
             <button
               v-if="isSuperadmin && entry.from_version && rollbackVersionIds.includes(entry.from_version)"
               type="button"
@@ -708,7 +835,7 @@ onUnmounted(() => {
         </label>
         <label class="workshop-field workshop-wide">
           {{ t('admin.strategy.workbenchHypothesis') }}
-          <input v-model="hypothesis" class="field" maxlength="500" :placeholder="t('admin.strategy.workbenchHypothesisPlaceholder')" />
+          <input id="strategy-hypothesis" v-model="hypothesis" class="field" maxlength="500" :placeholder="t('admin.strategy.workbenchHypothesisPlaceholder')" />
         </label>
         <label v-if="draftMode !== 'quant_pure'" class="workshop-field workshop-wide">
           {{ t('admin.strategy.workbenchPrompt') }}
@@ -815,8 +942,10 @@ onUnmounted(() => {
     </section>
 
     <!-- Backtest & Attribution -->
-    <section class="card workshop-panel">
+    <section id="strategy-replay" class="card workshop-panel">
       <h2>{{ t('admin.strategy.workbenchBacktest') }}</h2>
+      <p v-if="chosen" class="mono">{{ chosen.name }} · {{ chosen.id }}</p>
+      <p>{{ t('admin.strategy.workbenchReplayNotice') }}</p>
       <form v-if="isSuperadmin" class="workshop-fields" @submit.prevent="startReplay">
         <label class="workshop-field">
           {{ t('admin.strategy.workbenchCompare') }}
@@ -841,11 +970,11 @@ onUnmounted(() => {
         </label>
         <label class="workshop-field">
           {{ t('admin.strategy.workbenchStart') }}
-          <input v-model="start" class="field" type="date" required @input="startTouched = true" />
+          <input v-model="start" class="field" type="date" required />
         </label>
         <label class="workshop-field">
           {{ t('admin.strategy.workbenchEnd') }}
-          <input v-model="end" class="field" type="date" required @input="endTouched = true" />
+          <input v-model="end" class="field" type="date" required />
         </label>
         <div class="workshop-actions workshop-wide">
           <label class="workshop-rollback-row">
@@ -863,6 +992,7 @@ onUnmounted(() => {
           </button>
         </div>
       </form>
+      <p class="workshop-muted">{{ t('admin.strategy.workbenchReplayScope') }}</p>
       <div class="workshop-actions">
         <button v-for="run in state?.replays || []" :key="run.id" type="button" class="btn btn-ghost"
           :disabled="pollingJob" @click="inspect(run.id)">
@@ -890,6 +1020,11 @@ onUnmounted(() => {
                 <th scope="col">{{ t('admin.strategy.workbenchDrawdown') }}</th>
                 <th scope="col">{{ t('admin.strategy.workbenchTrades') }}</th>
                 <th scope="col">{{ t('admin.strategy.workbenchFees') }}</th>
+                <th scope="col">{{ t('admin.strategy.workbenchSharpe') }}</th>
+                <th scope="col">{{ t('admin.strategy.workbenchProfitFactor') }}</th>
+                <th scope="col">{{ t('admin.strategy.workbenchPayoffRatio') }}</th>
+                <th scope="col">{{ t('admin.strategy.workbenchFunding') }}</th>
+                <th scope="col">{{ t('admin.strategy.workbenchModelCost') }}</th>
                 <th v-if="showsGuardCount" scope="col">
                   {{ t('admin.strategy.workbenchGuardBlocked') }}
                 </th>
@@ -898,7 +1033,7 @@ onUnmounted(() => {
             <tbody>
               <tr v-for="arm in job.report.arms" :key="replayArmKey(arm)">
                 <th scope="row">
-                  {{ arm.name }}<span v-if="arm.model"> · {{ arm.model }}</span>
+                  {{ arm.name }} · {{ arm.version_id.slice(0, 8) }}<span v-if="arm.model"> · {{ arm.model }}</span>
                   <span v-if="job.request.news_events && job.request.news_events !== 'off'">
                     · {{ t(arm.news_events_enabled ? 'admin.strategy.workbenchNewsOn' : 'admin.strategy.workbenchNewsOff') }}
                   </span>
@@ -907,6 +1042,16 @@ onUnmounted(() => {
                 <td>{{ arm.metrics.max_drawdown_pct }}%</td>
                 <td>{{ arm.metrics.total_trades }}</td>
                 <td>{{ arm.metrics.fees_usdt }} USDT</td>
+                <td>{{ arm.metrics.sharpe_ratio ?? '—' }}</td>
+                <td>{{ arm.metrics.losing_trades ? arm.metrics.profit_factor ?? '—' : '—' }}</td>
+                <td>{{ arm.metrics.payoff_ratio ?? '—' }}</td>
+                <td>
+                  {{ arm.metrics.funding_symbols_supplied ? arm.metrics.funding_usdt ?? '—' : '—' }}
+                  <small v-if="arm.metrics.funding_symbols_supplied != null">
+                    ({{ arm.metrics.funding_symbols_supplied }}/{{ job.report.symbols.length }})
+                  </small>
+                </td>
+                <td>{{ arm.token_usage?.estimated_cost_usd ?? '—' }}</td>
                 <td v-if="showsGuardCount">
                   {{ arm.decisions.entry_guard_blocked ?? '—' }}
                 </td>
@@ -914,6 +1059,76 @@ onUnmounted(() => {
             </tbody>
           </table>
         </div>
+        <div v-if="regimeMatrix.length" class="workshop-table">
+          <h3 class="workshop-sub">{{ t('admin.strategy.workbenchRegimeMatrix') }}</h3>
+          <table class="table" :aria-label="t('admin.strategy.workbenchRegimeMatrix')">
+            <thead>
+              <tr>
+                <th scope="col">{{ t('admin.decisions.traceRegime') }}</th>
+                <th v-for="arm in job.report.arms" :key="replayArmKey(arm)" scope="col">
+                  {{ arm.name }} · {{ arm.version_id.slice(0, 8) }}
+                  {{ t(arm.news_events_enabled ? 'admin.strategy.workbenchNewsOn' : 'admin.strategy.workbenchNewsOff') }}
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="row in regimeMatrix" :key="row.regime">
+                <th scope="row">{{ row.regime }}</th>
+                <td v-for="(bucket, index) in row.buckets" :key="index" class="mono num">
+                  <template v-if="bucket">{{ bucket.trades }} · {{ bucket.win_rate_pct }}% · {{ bucket.net_pnl_usdt }}</template>
+                  <template v-else>—</template>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <details v-for="arm in job.report.arms" :key="replayArmKey(arm)" class="workshop-table">
+          <summary>{{ t('admin.strategy.hubRolling') }} · {{ arm.name }} · {{ t(arm.news_events_enabled ? 'admin.strategy.workbenchNewsOn' : 'admin.strategy.workbenchNewsOff') }}</summary>
+          <p>{{ t('admin.strategy.hubRollingNote') }}</p>
+          <table v-if="arm.rolling_validation?.length" class="table" :aria-label="t('admin.strategy.hubRolling')">
+            <thead><tr>
+              <th scope="col">{{ t('admin.strategy.hubTestStart') }}</th>
+              <th scope="col">{{ t('admin.strategy.hubTrainReturn') }}</th>
+              <th scope="col">{{ t('admin.strategy.hubTestReturn') }}</th>
+            </tr></thead>
+            <tbody>
+              <tr v-for="row in arm.rolling_validation" :key="row.test_start">
+                <th scope="row">{{ row.test_start }}</th>
+                <td class="mono num">{{ row.train_pct }}%</td>
+                <td class="mono num">{{ row.test_pct }}%</td>
+              </tr>
+            </tbody>
+          </table>
+          <p v-else>{{ t('admin.strategy.hubShortReplay') }}</p>
+        </details>
+        <details v-if="job.report.market_study">
+          <summary>{{ t('admin.strategy.hubMarketStudy') }}</summary>
+          <p class="workshop-muted">{{ t('admin.strategy.hubStudyNote') }}</p>
+          <div v-for="(study, symbol) in job.report.market_study" :key="symbol" class="mono">
+            <strong>{{ symbol }} · n = {{ study.samples ?? '—' }}</strong>
+            <p v-if="study.samples == null">{{ t('admin.strategy.hubStudyMissing') }}</p>
+            <div class="workshop-actions">
+              <span v-for="h in ['4', '12', '24']" :key="h">{{ h }}h · {{ study.momentum_rank_ic?.[h] ?? '—' }}</span>
+            </div>
+            <ol>
+              <li v-for="entry in study.transitions" :key="entry.at_ms">{{ fmtDateTime(entry.at_ms, activeTz) }} · {{ entry.state }}</li>
+            </ol>
+          </div>
+        </details>
+        <details>
+          <summary>{{ t('admin.strategy.workbenchDataNotes') }}</summary>
+          <p v-if="job.report.data_from && job.report.data_until_exclusive">
+            {{ t('admin.strategy.workbenchMarketRange', undefined, { start: job.report.data_from, end: job.report.data_until_exclusive }) }}
+          </p>
+          <p v-if="!job.report.market_manifest">{{ t('admin.strategy.workbenchNoManifest') }}</p>
+          <div v-for="(source, symbol) in job.report.market_manifest" :key="symbol" class="mono break-all">
+            <strong>{{ symbol }}</strong> · SHA-256 {{ source.sha256 }}
+            <div class="workshop-actions">
+              <span v-for="(count, series) in source.counts" :key="series" :class="{ 'badge badge-warn': !count }">{{ series }} · {{ count }}</span>
+            </div>
+          </div>
+          <ul><li v-for="note in job.report.limitations" :key="note">{{ note }}</li></ul>
+        </details>
         <p v-if="!job.request.news_events || job.request.news_events === 'off'">{{ t('admin.strategy.workbenchLimits') }}</p>
         <p v-else>
           {{ t('admin.strategy.workbenchNewsLimits') }}
@@ -946,7 +1161,7 @@ onUnmounted(() => {
     </section>
 
     <!-- Parallel Shadow Runner -->
-    <section v-if="state" class="card workshop-panel">
+    <section id="strategy-shadow" v-if="state" class="card workshop-panel">
       <div class="workshop-actions">
         <div>
           <h2>{{ t('admin.strategy.workbenchShadowTitle') }}</h2>
@@ -983,8 +1198,10 @@ onUnmounted(() => {
           <div><span>{{ t('admin.strategy.workbenchShadowCycles') }}</span><strong>{{ state.shadow.cycles_evaluated }}</strong></div>
           <div><span>{{ t('admin.strategy.workbenchShadowEquity') }}</span><strong>{{ state.shadow.virtual_equity }} U</strong></div>
           <div><span>{{ t('admin.strategy.workbenchShadowReturn') }}</span><strong>{{ formatSignedPct(state.shadow.virtual_return_pct) }}</strong></div>
+          <div><span>{{ t('admin.strategy.workbenchBaselineReturn') }}</span><strong>{{ formatSignedPct(state.shadow.live_return_pct) }}</strong></div>
+          <div><span>{{ t('admin.strategy.workbenchReturnSpread') }}</span><strong>{{ formatSignedNumber(state.shadow.alpha_vs_live_pct) }}</strong></div>
           <div><span>{{ t('admin.strategy.workbenchShadowDrawdown') }}</span><strong>{{ state.shadow.max_drawdown_pct }}%</strong></div>
-          <div><span>{{ t('admin.strategy.workbenchShadowDivergences') }}</span><strong>{{ state.shadow.total_divergences }}</strong></div>
+          <div><span>{{ t('admin.strategy.workbenchShadowDivergences') }}</span><strong>{{ state.shadow.divergence_count }}</strong></div>
         </div>
         <div v-if="(state.shadow.arms || []).length" class="workshop-table">
           <h3 class="workshop-sub">{{ t('admin.strategy.workbenchShadowArmsTitle') }}</h3>
@@ -1031,7 +1248,7 @@ onUnmounted(() => {
             </tbody>
           </table>
         </div>
-        <div v-if="(state.shadow.divergence_log || []).length" class="workshop-table">
+        <div v-if="(state.shadow.recent_divergences || []).length" class="workshop-table">
           <h3 class="workshop-sub">{{ t('admin.strategy.workbenchShadowLogTitle') }}</h3>
           <table class="table" :aria-label="t('admin.strategy.workbenchShadowLogTitle')">
             <thead>
@@ -1044,7 +1261,7 @@ onUnmounted(() => {
               </tr>
             </thead>
             <tbody>
-              <tr v-for="(d, idx) in (state.shadow.divergence_log || []).slice(-10).reverse()" :key="idx">
+              <tr v-for="(d, idx) in (state.shadow.recent_divergences || []).slice(-10).reverse()" :key="idx">
                 <th scope="row" class="mono num">#{{ d.cycle }}</th>
                 <td class="mono">{{ d.instId }}</td>
                 <td class="mono">{{ d.shadow_action }}</td>

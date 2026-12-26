@@ -336,9 +336,11 @@ def test_workbench_and_control_plane_http_endpoints(monkeypatch, tmp_path):
     assert diff_resp.json()["summary"]["risk_changes"] >= 1
 
     assert client.post(f"{base}/activation", json={
+        "review_id": client.get(f"{base}/review", params={"candidate": v1_id}).json()["review_id"],
         "account_scope": "okx:demo:http", "version_id": v1_id, "expected_version": None,
     }).status_code == 200
     assert client.post(f"{base}/activation", json={
+        "review_id": client.get(f"{base}/review", params={"candidate": v2_id}).json()["review_id"],
         "account_scope": "okx:demo:http", "version_id": v2_id, "expected_version": v1_id,
     }).status_code == 200
 
@@ -362,6 +364,7 @@ def test_workbench_and_control_plane_http_endpoints(monkeypatch, tmp_path):
     replay_dir.mkdir(parents=True, exist_ok=True)
     (replay_dir / f"{job_id}.json").write_text(json.dumps({
         "id": job_id,
+        "account_scope": strategy_replay_jobs.strategy_workbench.account_key(),
         "status": "completed",
         "venue": "okx",
         "request": {"version_ids": [v1_id, v2_id], "symbols": ["BTC-USDT-SWAP"]},
@@ -419,6 +422,15 @@ def test_workbench_and_control_plane_http_endpoints(monkeypatch, tmp_path):
     tr_pos = client.get(f"{base}/trace/positions/{seeded['position_uid']}")
     assert tr_pos.status_code == 200 and tr_pos.json()["position"]["net_pnl"] == 268.5
     assert client.get(f"{base}/trace/cycles/missing_cyc").status_code == 404
+    monkeypatch.setattr(api, "account_key", lambda: "okx:live:http")
+    monkeypatch.setattr("astra_backend.strategy_workbench.account_key", lambda: "okx:live:http")
+    assert client.get(f"{base}/replays/{job_id}").status_code == 404
+    assert client.get(f"{base}/replays/{job_id}/attribution").status_code == 404
+    assert client.get(base).json()["replays"] == []
+    assert client.get(f"{base}/trace/cycles").json()["cycles"] == []
+    assert client.get(f"{base}/trace/cycles", params={"account_scope": "okx:demo:http"}).status_code == 403
+    assert client.get(f"{base}/trace/cycles/{seeded['cycle_id']}?include_snapshot=true").status_code == 404
+    assert client.get(f"{base}/trace/positions/{seeded['position_uid']}?include_snapshot=true").status_code == 404
 
 
 def test_all_five_agent_tool_bugs_fixed(monkeypatch, tmp_path):
@@ -523,6 +535,7 @@ def test_all_five_agent_tool_bugs_fixed(monkeypatch, tmp_path):
     replay_dir.mkdir(parents=True, exist_ok=True)
     raw_job = {
         "id": job_id,
+        "account_scope": strategy_replay_jobs.strategy_workbench.account_key(),
         "status": "completed",
         "report": {
             "comparison": {"return_diff_pct": 1.8},
@@ -592,6 +605,7 @@ def test_trace_tools_proposals_rbac_and_engine_closed_loop(monkeypatch, tmp_path
     replay_dir.mkdir(parents=True, exist_ok=True)
     (replay_dir / f"{job_id}.json").write_text(json.dumps({
         "id": job_id,
+        "account_scope": strategy_replay_jobs.strategy_workbench.account_key(),
         "status": "completed",
         "request": {"version_ids": [v1["id"], v2["id"]], "symbols": ["BTC-USDT-SWAP"]},
         "report": {"arms": [{"version_id": v2["id"], "metrics": {"trades": [
@@ -688,6 +702,9 @@ def test_trace_tools_proposals_rbac_and_engine_closed_loop(monkeypatch, tmp_path
     # LIVE account enforces PUBLISH LIVE STRATEGY / ROLLBACK LIVE STRATEGY confirm phrases
     monkeypatch.setattr(wb, "account_key", lambda: "okx:live:loop")
     monkeypatch.setattr(tools_write, "account_key", lambda: "okx:live:loop")
+    with pytest.raises(ValueError, match="历史"):
+        tools_write.build_proposal_item("propose_strategy_rollback", {"target_version_id": v1["id"]})
+    wb.activate("okx:live:loop", v1["id"], expected=None)
     live_act = tools_write.build_proposal_item("propose_strategy_activation", {"version_id": v3_id, "reason": "Go live"})
     assert live_act["high_risk"] is True
     assert live_act["required_phrase"] == "PUBLISH LIVE STRATEGY"
@@ -707,3 +724,26 @@ def test_trace_tools_proposals_rbac_and_engine_closed_loop(monkeypatch, tmp_path
     })
     assert live_rb["high_risk"] is True
     assert live_rb["required_phrase"] == "ROLLBACK LIVE STRATEGY"
+
+
+def test_gate_review_filters_account_version_time_and_outcome(tmp_path):
+    from datetime import datetime, timezone
+    from astra_backend.trace.market_context import gate_review
+    from astra_backend.trace_store import TraceStore
+
+    store = TraceStore(tmp_path / "review.db")
+    now = datetime(2026, 12, 28, 1, tzinfo=timezone.utc)
+    for offset, account, version, status in [
+        (0, "a", "v1", "blocked"), (-86400, "a", "v1", "rejected"),
+        (-1, "a", "v1", "filled"), (-2, "a", "v2", "blocked"),
+        (-3, "b", "v1", "blocked"), (1, "a", "v1", "blocked"),
+    ]:
+        cid = store.record_cycle(account_key=account, venue="okx", environment="demo",
+                                 trigger_type="scheduled", strategy_version_id=version,
+                                 as_of_ms=(int(now.timestamp()) + offset) * 1000)
+        store.upsert_decision_items(cid, [{"item_kind": "entry", "inst_id": "BTC", "action": "WAIT",
+                                           "status": status, "reject_stage": "gate", "reject_code": "risk"}])
+    assert gate_review(store, "a", "v1", now=now) == [
+        {"stage": "gate", "code": "risk", "today": 1, "yesterday": 1, "week": 1, "last_week": 1}
+    ]
+    assert gate_review(store, "a", now=now)[0]["week"] == 2

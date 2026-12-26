@@ -23,23 +23,16 @@ from astra_backend.shadow_runner import (
 )
 from astra_backend.strategy_replay import ReplayRequest
 from astra_backend.strategy_replay_jobs import ReplayBusy, get_replay_job, list_replay_jobs, start_replay_job
+from astra_backend.strategy_review import Activation, activate_reviewed, strategy_review
 from astra_backend.strategy_workbench import (
-    OnlineStrategyDraft, StrategyChanged, account_key, activate, diff_versions, effective_risk_for_account,
+    OnlineStrategyDraft, StrategyChanged, account_key, diff_versions, effective_risk_for_account,
     freeze_draft, get_account_risk_overrides, get_version_detail, list_versions, public_version,
     rollback_to_version, save_version, set_account_risk_overrides,
 )
+from astra_backend.trace.market_context import cycle_market_context, gate_review
 from astra_backend.trace_store import get_trace_store
 
 router = APIRouter(prefix="/api/v1/admin/strategy-workbench", tags=["strategy"])
-
-
-class Activation(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    expected_version: str | None
-    version_id: str = Field(min_length=1)
-    account_scope: str
-    reason: str = Field(default="", max_length=300)
 
 
 class RollbackPayload(BaseModel):
@@ -106,6 +99,19 @@ def diff_strategy_versions(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+@router.get("/review")
+def review_strategy(
+    candidate: str = Query(min_length=1, max_length=128),
+    job_id: str | None = Query(default=None, pattern="^[a-f0-9]{32}$"),
+    x_astra_session: str | None = Header(default=None, alias="X-Astra-Session"),
+) -> dict:
+    require_admin_header(x_astra_session=x_astra_session)
+    try:
+        return strategy_review(account_key(), candidate, job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Review evidence unavailable") from exc
+
+
 @router.get("/versions/{version_id}")
 def version_detail(version_id: str,
                    x_astra_session: str | None = Header(default=None, alias="X-Astra-Session")) -> dict:
@@ -136,14 +142,16 @@ def activate_version(payload: Activation,
     if account != payload.account_scope:
         raise HTTPException(status_code=409, detail="The active account changed. Refresh before publishing.")
     try:
-        activate(account, payload.version_id, expected=payload.expected_version,
-                 actor=actor["username"], reason=payload.reason)
+        activate_reviewed(
+            account, payload.version_id, expected=payload.expected_version,
+            actor=actor["username"], reason=payload.reason, job_id=payload.job_id, review_id=payload.review_id,
+        )
     except StrategyChanged as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     audit_record("strategy.version.activate", "success", {"actor": actor["username"],
-                 "before": payload.expected_version, "after": payload.version_id})
+                 "before": payload.expected_version, "after": payload.version_id, "review_id": payload.review_id})
     return list_versions(account)
 
 
@@ -330,11 +338,15 @@ def trace_cycles(
     x_astra_session: str | None = Header(default=None, alias="X-Astra-Session"),
 ) -> dict:
     require_admin_header(x_astra_session=x_astra_session)
+    current = account_key()
+    if not current or (account_scope is not None and account_scope != current):
+        raise HTTPException(status_code=403, detail="Account scope mismatch")
     return {
+        "gate_review": gate_review(get_trace_store(), current, strategy_version_id),
         "cycles": list_recent_trace_cycles(
             limit=limit,
             strategy_version_id=strategy_version_id,
-            account_scope=account_scope,
+            account_scope=current,
         ),
     }
 
@@ -346,10 +358,23 @@ def trace_cycle_detail(
     x_astra_session: str | None = Header(default=None, alias="X-Astra-Session"),
 ) -> dict:
     require_admin_header(x_astra_session=x_astra_session)
-    res = get_trace_store().trace_by_cycle(cycle_id, include_snapshot=include_snapshot, include_news=True)
+    res = get_trace_store().trace_by_cycle(cycle_id, account=account_key(), include_snapshot=include_snapshot, include_news=True)
     if res is None:
         raise HTTPException(status_code=404, detail=f"Trace cycle not found: {cycle_id}")
     return res
+
+
+@router.get("/trace/cycles/{cycle_id}/market")
+def trace_market(
+    cycle_id: str,
+    symbol: str = Query(min_length=1, max_length=80),
+    x_astra_session: str | None = Header(default=None, alias="X-Astra-Session"),
+) -> dict:
+    require_admin_header(x_astra_session=x_astra_session)
+    result = cycle_market_context(get_trace_store(), account_key(), cycle_id, symbol)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Market context unavailable")
+    return result
 
 
 @router.get("/trace/positions/{position_uid}")
@@ -359,7 +384,7 @@ def trace_position_detail(
     x_astra_session: str | None = Header(default=None, alias="X-Astra-Session"),
 ) -> dict:
     require_admin_header(x_astra_session=x_astra_session)
-    res = get_trace_store().trace_by_position(position_uid, include_snapshot=include_snapshot)
+    res = get_trace_store().trace_by_position(position_uid, account=account_key(), include_snapshot=include_snapshot)
     if res is None:
         raise HTTPException(status_code=404, detail=f"Trace position not found: {position_uid}")
     return res

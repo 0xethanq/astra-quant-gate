@@ -17,7 +17,7 @@ from astra_backend.replay.loader import (
     _model_decisions,
     _ms,
 )
-from astra_backend.replay.metrics import build_playbook_breakdown
+from astra_backend.replay.metrics import build_playbook_breakdown, payoff_ratio, rolling_validation
 from astra_backend.replay.planner import (
     allocate_legacy_bar_orders,
     build_bar_packages,
@@ -521,6 +521,7 @@ def _run_version(
     report["fees_usdt"] = round(sum(float(row["fee"]) + float(row["entry_fee"]) for row in full_trades), 6)
     playbook_breakdown = build_playbook_breakdown(full_trades)
 
+    report["payoff_ratio"] = payoff_ratio(full_trades)
     report["trades"] = full_trades[-100:]
     return {
         "version_id": version["id"],
@@ -528,6 +529,7 @@ def _run_version(
         "mode": mode,
         "schema_version": mode if is_v3 else (PORTFOLIO_V2_SCHEMA_VERSION if is_v2 else "legacy"),
         "metrics": report,
+        "rolling_validation": rolling_validation(full_curve),
         "robustness": robust_pack["robustness"],
         "breakdown": robust_pack["breakdown"],
         "funnel_summary": {

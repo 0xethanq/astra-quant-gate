@@ -46,9 +46,31 @@ export interface StrategyVersion {
     author_name?: string;
     canonical_sha256?: string;
     imported_at?: string;
+    signature_status?: 'unsigned' | 'verified';
   } | null;
   read_only_benchmark?: boolean;
   created_at?: string;
+}
+
+export function favoritesFirst(versions: StrategyVersion[], ids: string[]) {
+  const favorites = new Set(ids);
+  return [...versions].sort((a, b) => Number(favorites.has(b.id)) - Number(favorites.has(a.id)));
+}
+
+export function packageHistory(versions: StrategyVersion[], packageId?: string) {
+  if (!packageId) return [];
+  return versions.filter(v => v.source_meta?.package_id === packageId);
+}
+
+export function isNewerRelease(candidate: string, installed: string[]) {
+  const stable = /^\d+\.\d+\.\d+$/;
+  if (!installed.length || !stable.test(candidate) || !installed.every(v => stable.test(v))) return false;
+  const parts = candidate.split('.').map(BigInt);
+  return installed.every(version => {
+    const base = version.split('.').map(BigInt);
+    const index = parts.findIndex((value, i) => value !== base[i]);
+    return index >= 0 && parts[index] > base[index];
+  });
 }
 
 export interface StrategyModelStatus {
@@ -59,6 +81,7 @@ export interface StrategyModelStatus {
 }
 
 export interface ActivationHistoryEntry {
+  review?: RecordedReview;
   from_version: string | null;
   to_version: string | null;
   at: string;
@@ -90,6 +113,47 @@ export interface VersionDiffPayload {
   };
 }
 
+export function formatSettingValue(value: unknown): string {
+  return value === undefined ? '—' : JSON.stringify(value);
+}
+
+// Compare JSON objects by key and ordered rules by index. Keep empty containers
+// visible so clearing a rule list cannot disappear from the review.
+export function changedSettings(rows: VersionDiffPayload['field_diffs']): VersionDiffPayload['field_diffs'] {
+  const changes: VersionDiffPayload['field_diffs'] = [];
+  function visit(field: string, before: unknown, after: unknown) {
+    if (before === after) return;
+    if (before && after && typeof before === 'object' && typeof after === 'object'
+        && Array.isArray(before) === Array.isArray(after)) {
+      const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
+      for (const key of keys) {
+        const suffix = Array.isArray(before) ? `[${key}]`
+          : /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(key) ? `.${key}` : `[${JSON.stringify(key)}]`;
+        const path = field + suffix;
+        visit(path, Object.hasOwn(before, key) ? Reflect.get(before, key) : undefined,
+          Object.hasOwn(after, key) ? Reflect.get(after, key) : undefined);
+      }
+      return;
+    }
+    changes.push({ field, before, after });
+  }
+  for (const row of rows) visit(row.field, row.before, row.after);
+  return changes;
+}
+
+export function utcReplayDay(ms: number) {
+  return {
+    start: new Date(ms).toISOString().slice(0, 10),
+    end: new Date(ms + 86_400_000).toISOString().slice(0, 10),
+  };
+}
+
+export function replayWindow(version: unknown, timestamp: unknown, versions: StrategyVersion[]) {
+  if (typeof version !== 'string' || !versions.some(v => v.id === version)) return null;
+  if (typeof timestamp !== 'string' || !/^\d{13}$/.test(timestamp)) return null;
+  return { version, ...utcReplayDay(Number(timestamp)) };
+}
+
 export type ReplayNewsMode = 'off' | 'context' | 'compare';
 
 export function replayArmKey(arm: { version_id: string; news_events_enabled?: boolean }): string {
@@ -104,6 +168,12 @@ export interface ReplayArm {
   model: string | null;
   news_events_enabled?: boolean;
   metrics: {
+    sharpe_ratio?: number;
+    profit_factor?: number;
+    payoff_ratio?: string | null;
+    funding_symbols_supplied?: number;
+    losing_trades?: number;
+    funding_usdt?: number;
     total_trades: number;
     total_return_pct: number;
     max_drawdown_pct: number;
@@ -113,9 +183,24 @@ export interface ReplayArm {
   decisions: Record<string, number>;
   action_counts?: Record<string, number>;
   token_usage?: Record<string, number>;
+  rolling_validation?: { test_start: string; train_pct: string; test_pct: string }[];
+  breakdown?: { by_regime?: Record<string, ReplayDimensionalBucket> };
+}
+
+export function regimeRows(arms: ReplayArm[]) {
+  const regimes = new Set(arms.flatMap(arm => Object.keys(arm.breakdown?.by_regime || {})));
+  return [...regimes].sort().map(regime => ({
+    regime,
+    buckets: arms.map(arm => arm.breakdown?.by_regime?.[regime]),
+  }));
+}
+
+export function matchesReplay(job: ReplayJob | undefined, id: string, account?: string): job is ReplayJob {
+  return Boolean(account && job?.id === id && job.account_scope === account);
 }
 
 export interface ReplayJob {
+  account_scope?: string;
   id: string;
   status: 'running' | 'completed' | 'failed' | 'interrupted';
   steps: number;
@@ -123,6 +208,14 @@ export interface ReplayJob {
   request: { version_ids: string[]; start: string; end: string; news_events?: ReplayNewsMode };
   report?: {
     limitations: string[];
+    data_from?: string;
+    data_until_exclusive?: string;
+    market_study?: Record<string, {
+      samples?: number;
+      momentum_rank_ic?: Record<string, number>;
+      transitions?: { at_ms: number; state: string }[];
+    }>;
+    market_manifest?: Record<string, { sha256: string; counts: Record<string, number> }>;
     symbols: string[];
     comparison?: {
       return_diff_pct?: number;
@@ -236,6 +329,8 @@ export interface GoldenComparePayload {
 }
 
 export interface ShadowArmSummary {
+  account_key: string;
+  last_step_at_ms: number | null;
   arm_id: string;
   session_id?: string;
   status: 'active' | 'stopped' | string;
@@ -251,6 +346,7 @@ export interface ShadowArmSummary {
 }
 
 export interface ShadowReport {
+  last_step_at_ms: number | null;
   session_id: string;
   status: 'active' | 'stopped' | string;
   account_key: string;
@@ -260,12 +356,13 @@ export interface ShadowReport {
   virtual_return_pct: number;
   alpha_vs_live_pct?: number | null;
   max_drawdown_pct: number;
-  total_divergences: number;
+  live_return_pct?: number | null;
+  divergence_count: number;
   total_trades?: number;
   win_rate_pct?: number;
   equity_curve?: { ts_ms?: number; equity?: number }[];
   arms?: ShadowArmSummary[];
-  divergence_log?: {
+  recent_divergences?: {
     cycle?: number;
     ts_ms?: number;
     instId: string;
@@ -538,6 +635,92 @@ export function formatSignedR(v: number | null | undefined, digits = 2): string 
   return `${n > 0 ? '+' : ''}${n.toFixed(digits)}R`;
 }
 
+export function shadowEvidence(shadow: ShadowReport | null | undefined, candidate: string, account: string) {
+  let latest: ShadowReport | ShadowArmSummary | undefined;
+  for (const run of [shadow, ...(shadow?.arms || [])]) {
+    if (!run || run.account_key !== account || run.candidate_version_id !== candidate) continue;
+    if (!(run.cycles_evaluated > 0) || !run.last_step_at_ms || !Number.isFinite(run.last_step_at_ms)) continue;
+    if (run.last_step_at_ms > (latest?.last_step_at_ms ?? 0)) latest = run;
+  }
+  return latest;
+}
+
 export function shadowArmStatusClass(status: string): string {
   return String(status || '').toLowerCase() === 'active' ? 'badge-up' : 'badge-warn';
+}
+
+// Events are in timeline order. Keep their original numbers even outside the chart.
+export function marketMarkerGroups(events: { ms: number }[], startMs: number) {
+  const groups: { x: number; first: number; last: number }[] = [];
+  events.forEach(({ ms }, i) => {
+    const x = (ms - startMs) / 900000 * 10;
+    if (x < 0 || x >= 480) return;
+    const previous = groups.at(-1);
+    if (previous && x - previous.x < 60) previous.last = i + 1;
+    else groups.push({ x, first: i + 1, last: i + 1 });
+  });
+  return groups;
+}
+
+export function reviewJobs(jobs: ReplayJob[], account: string, candidate: string, base: string | null) {
+  const matching = jobs.filter(run => run.account_scope === account && run.status === 'completed'
+    && run.request?.version_ids?.includes(candidate));
+  if (!base) return matching;
+  return matching.sort((a, b) => Number(b.request.version_ids.includes(base)) - Number(a.request.version_ids.includes(base)));
+}
+
+interface ReviewVersion {
+  id: string;
+  name: string;
+  mode: string;
+  source: { package_id?: string; package_version?: string; signature_status?: string };
+}
+export type RecordedReview = Omit<StrategyReview, 'diff'> & {
+  diff: { summary: VersionDiffPayload['summary']; fields: string[]; risks: string[] } | null;
+};
+
+export interface StrategyReview {
+  review_id: string;
+  job_id: string | null;
+  account_scope: string;
+  baseline: ReviewVersion | null;
+  candidate: ReviewVersion;
+  diff: Pick<VersionDiffPayload, 'field_diffs' | 'risk_diffs' | 'summary'> | null;
+  gaps: string[];
+  shadow: (Pick<ShadowReport, 'cycles_evaluated' | 'last_step_at_ms' | 'virtual_return_pct' |
+    'max_drawdown_pct' | 'recent_divergences' | 'divergence_count'> & { started_at_ms?: number }) | null;
+  replay: {
+    job_id: string;
+    data_from: string;
+    data_until_exclusive: string;
+    costs: Record<string, string | number | null>;
+    fingerprints: Record<string, string | null>;
+    arms: {
+      version_id: string;
+      news_events_enabled: boolean | null;
+      total_return_pct: number | null;
+      max_drawdown_pct: number | null;
+      total_trades: number | null;
+      fees_usdt: number | null;
+      estimated_cost_usd: number | null;
+      windows: { test_start: string; train_pct: string; test_pct: string }[];
+    }[];
+  } | null;
+}
+
+export function reviewMatches(review: StrategyReview, account: string, base: string | null, candidate: string, jobId: string) {
+  return review.account_scope === account && (review.baseline?.id ?? null) === base
+    && review.candidate.id === candidate && (!review.replay || review.replay.job_id === jobId);
+}
+
+export function improvementDraft(review: RecordedReview, state: WorkbenchPayload, objective: string) {
+  const parent = state.versions.find(v => v.id === review.candidate.id);
+  if (!parent || review.account_scope !== state.account_scope || parent.mode !== review.candidate.mode) return null;
+  const mode = parent.mode;
+  if (mode !== 'quant_pure' && mode !== 'candidate_portfolio_v3' && mode !== 'llm_portfolio_v2') return null;
+  const arms = review.replay?.arms.filter(arm => arm.version_id === parent.id) ?? [];
+  const evidence = arms.map(arm =>
+    `news=${arm.news_events_enabled ?? '—'} DD=${arm.max_drawdown_pct == null ? '—' : arm.max_drawdown_pct + '%'} N=${arm.total_trades ?? '—'}`);
+  const hypothesis = [`#${review.review_id}`, objective, ...evidence, ...review.gaps].join(' · ').slice(0, 500);
+  return { parent: parent.id, name: parent.name.slice(0, 69) + ' · ' + review.review_id.slice(0, 8), mode, hypothesis } as const;
 }

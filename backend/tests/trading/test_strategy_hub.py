@@ -27,7 +27,11 @@ from astra_backend.strategy_hub import (
 )
 from astra_backend.strategy_workbench import (
     OnlineStrategyDraft,
+    activate,
     active_strategy,
+    list_versions,
+    rollback_to_version,
+    StrategyChanged,
     freeze_draft,
     get_version,
     save_version,
@@ -103,6 +107,43 @@ class StrategyHubCoreTest(unittest.TestCase):
         self._env_patch = mock.patch.dict(os.environ, {"ASTRA_DATA_DIR": self._tmp.name, "ASTRA_EDITION": "okx"})
         self._env_patch.start()
         self.addCleanup(self._env_patch.stop)
+
+    def test_signature_covers_metadata_and_cannot_be_removed_for_pinned_id(self):
+        import json
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from astra_backend.strategy_hub.schema import signature_message
+
+        pkg = _sample_strategy_package()
+        self.assertEqual(inspect_package(pkg)["signature_status"], "unsigned")
+        signing_key = Ed25519PrivateKey.generate()
+        signature = signing_key.sign(signature_message(AstraPackage.model_validate(pkg)))
+        pkg["integrity"]["ed25519"] = signature.hex()
+        self.assertFalse(inspect_package(pkg)["ok"])
+        trust = Path(self._tmp.name) / "strategy_trusted_keys.json"
+        trust.write_text(json.dumps({pkg["package_id"]: signing_key.public_key().public_bytes_raw().hex()}))
+        self.assertEqual(inspect_package(pkg)["signature_status"], "verified")
+        result = import_package(pkg)
+        self.assertEqual(get_version(result["imported_id"])["source_meta"]["signature_status"], "verified")
+        pkg["metadata"]["name"] = "Replacement"
+        pkg["integrity"]["canonical_sha256"] = compute_canonical_sha256(pkg)
+        with self.assertRaisesRegex(ValueError, "Invalid strategy package signature"):
+            import_package(pkg)
+        del pkg["integrity"]["ed25519"]
+        with self.assertRaisesRegex(ValueError, "Signature required"):
+            import_package(pkg)
+        trust.write_text("{")
+        self.assertFalse(inspect_package(pkg)["ok"])
+
+    def test_research_examples_are_inspectable_inactive_and_model_free(self):
+        from astra_backend.strategy_hub import client_capabilities_payload
+
+        examples = client_capabilities_payload()["examples"]
+        self.assertEqual(len(examples), 2)
+        for example in examples:
+            inspection = inspect_package(example)
+            self.assertTrue(inspection["ok"], inspection["errors"])
+            self.assertFalse(inspection["compatibility"]["requires_llm"])
+            self.assertFalse(import_package(example)["activated"])
 
     def test_builtin_features_catalog_non_empty(self):
         features = get_builtin_features()
@@ -214,8 +255,48 @@ class StrategyHubCoreTest(unittest.TestCase):
             self.assertEqual(ver_apply["risk_overrides"]["ASTRA_MIN_RISK_REWARD"], 1.8)
             self.assertEqual(ver_apply["risk_overrides"]["ASTRA_RISK_PER_TRADE_RATIO"], 0.01)
 
+    def test_import_shadow_publish_and_rollback_preserve_account_history(self):
+        from astra_backend.shadow_runner import start_shadow_session, stop_shadow_session
+
+        account = "okx:demo:default"
+        original = import_package(_sample_strategy_package(), actor="root", origin="community")["imported_id"]
+        activate(account, original, expected=None)
+        before = list_versions(account)
+        candidate = import_package(
+            _sample_strategy_package(mode="candidate_portfolio_v3"), actor="root", origin="community",
+        )["imported_id"]
+        shadow_dir = Path(self._tmp.name) / "shadow"
+        report = start_shadow_session(account, candidate, state_dir=shadow_dir)
+        self.assertEqual(report["candidate_version_id"], candidate)
+        self.assertEqual(active_strategy(account)["id"], original)
+        self.assertEqual(stop_shadow_session(account, state_dir=shadow_dir)["status"], "stopped")
+        with self.assertRaisesRegex(ValueError, "history"):
+            rollback_to_version(account, candidate, expected=original)
+        self.assertEqual(list_versions(account)["activation_history"], before["activation_history"])
+
+        activate(account, candidate, expected=original)
+        with self.assertRaises(StrategyChanged):
+            rollback_to_version(account, original, expected=original)
+        self.assertEqual(active_strategy(account)["id"], candidate)
+        rollback_to_version(account, original, expected=candidate, actor="root", reason="restore baseline")
+        retry = rollback_to_version(account, original, expected=original)
+        self.assertFalse(retry["changed"])
+        restored = list_versions(account)
+        self.assertEqual(restored["active_version"], original)
+        self.assertEqual(restored["rollback_version_ids"], [candidate])
+        event, publish, initial = restored["activation_history"]
+        self.assertEqual(initial, before["activation_history"][0])
+        self.assertEqual(publish["action"], "activate")
+        self.assertEqual(event["action"], "rollback")
+        self.assertEqual((event["from_version"], event["to_version"]), (candidate, original))
+        self.assertEqual((event["actor"], event["reason"]), ("root", "restore baseline"))
+
     def test_import_llm_strategy_without_active_llm_remains_inactive_candidate(self):
         pkg = _sample_strategy_package(mode="candidate_portfolio_v3", veto_mode="llm_veto")
+        self.assertFalse(inspect_package(pkg)["summary"]["has_custom_instruction"])
+        pkg["payload"]["prompt_instruction"] = "Review volatility before veto"
+        pkg["integrity"] = {"canonical_sha256": compute_canonical_sha256(pkg)}
+        self.assertTrue(inspect_package(pkg)["summary"]["has_custom_instruction"])
         with mock.patch("astra_backend.llm_manager.get_active_llm_runtime", side_effect=RuntimeError("no llm")):
             report = inspect_package(pkg)
             self.assertTrue(report["ok"])

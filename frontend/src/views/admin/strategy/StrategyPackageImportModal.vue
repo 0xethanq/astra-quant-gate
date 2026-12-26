@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import { ShieldCheck, Upload } from 'lucide-vue-next';
+import { isNewerRelease, packageHistory, type WorkbenchPayload } from './workbenchLogic';
 import BaseDialog from '../../../components/base/BaseDialog.vue';
 import { useApi } from '../../../composables/useApi';
 import { useI18n } from '../../../composables/useI18n';
@@ -38,10 +39,35 @@ const importing = ref(false);
 const parseError = ref('');
 const report = ref<PackageInspectionReport | null>(null);
 
+const localVersions = ref<WorkbenchPayload['versions']>([]);
+const strategyId = computed(() => report.value?.kind === 'strategy' ? report.value.package_id : undefined);
+const history = computed(() => packageHistory(localVersions.value, strategyId.value));
+const updateAvailable = computed(() => isNewerRelease(report.value?.version || '',
+  history.value.map(v => v.source_meta?.package_version || '')));
+
+watch(strategyId, async (id, _, onCleanup) => {
+  localVersions.value = [];
+  if (!id) return;
+  let current = true;
+  onCleanup(() => { current = false; });
+  try {
+    const data = await api<WorkbenchPayload>('/api/v1/admin/strategy-workbench');
+    if (current) localVersions.value = data.versions;
+  } catch (err) {
+    if (current) toast.err(t('admin.strategy.actionFailed', undefined, { msg: String(err) }));
+  }
+});
+
+let inspectionId = 0;
+
 watch(
-  () => props.open,
-  (isOpen) => {
+  [() => props.open, () => props.initialUrl],
+  ([isOpen]) => {
+    inspectionId++;
+    inspecting.value = false;
     if (isOpen) {
+      rawText.value = '';
+      origin.value = 'paste';
       parseError.value = '';
       report.value = null;
       nameOverride.value = '';
@@ -55,25 +81,54 @@ watch(
       }
     }
   },
+  { immediate: true },
 );
 
 const canImport = computed(
   () => Boolean(props.isSuperadmin && report.value?.ok && !inspecting.value && !importing.value),
 );
 
+async function inspectExample(slug: string) {
+  const id = ++inspectionId;
+  inspecting.value = true;
+  report.value = null;
+  parseError.value = '';
+  try {
+    const data = await api<{ examples: { package_id: string }[] }>('/api/v1/admin/strategy-hub/capabilities');
+    if (id !== inspectionId) return;
+    const sample = data.examples?.find(example => example.package_id === slug);
+    if (!sample) throw new Error(t('admin.strategy.hubExampleMissing'));
+    remoteUrl.value = '';
+    rawText.value = JSON.stringify(sample, null, 2);
+    origin.value = 'paste';
+    await inspect();
+  } catch (err) {
+    if (id === inspectionId) parseError.value = String(err);
+  } finally {
+    if (id === inspectionId) inspecting.value = false;
+  }
+}
+
 async function onFileSelected(event: Event) {
   const input = event.target as HTMLInputElement | null;
   const file = input?.files?.[0];
   if (!file) return;
+  const id = ++inspectionId;
+  inspecting.value = true;
+  report.value = null;
   try {
-    rawText.value = await file.text();
+    const content = await file.text();
+    if (id !== inspectionId) return;
+    rawText.value = content;
     origin.value = 'file';
     report.value = null;
     parseError.value = '';
     await inspect();
   } catch (err) {
+    if (id !== inspectionId) return;
     parseError.value = err instanceof Error ? err.message : String(err);
   } finally {
+    if (id === inspectionId) inspecting.value = false;
     if (input) input.value = '';
   }
 }
@@ -91,6 +146,7 @@ function currentOptions() {
 async function inspectFromUrl() {
   const url = remoteUrl.value.trim();
   if (!url) return;
+  const id = ++inspectionId;
   parseError.value = '';
   report.value = null;
   inspecting.value = true;
@@ -102,17 +158,20 @@ async function inspectFromUrl() {
         options: currentOptions(),
       }),
     }) as { package: Record<string, unknown>; inspection: PackageInspectionReport };
+    if (id !== inspectionId) return;
     rawText.value = JSON.stringify(res.package, null, 2);
     origin.value = 'community';
     report.value = res.inspection;
   } catch (err) {
+    if (id !== inspectionId) return;
     parseError.value = err instanceof Error ? err.message : String(err);
   } finally {
-    inspecting.value = false;
+    if (id === inspectionId) inspecting.value = false;
   }
 }
 
 async function inspect() {
+  const id = ++inspectionId;
   parseError.value = '';
   report.value = null;
   const parsed = parsePackageJsonText(rawText.value);
@@ -122,17 +181,19 @@ async function inspect() {
   }
   inspecting.value = true;
   try {
-    report.value = await api('/api/v1/admin/strategy-hub/inspect', {
+    const result = await api('/api/v1/admin/strategy-hub/inspect', {
       method: 'POST',
       body: JSON.stringify({
         package: parsed.data,
         options: currentOptions(),
       }),
     }) as PackageInspectionReport;
+    if (id === inspectionId) report.value = result;
   } catch (err) {
+    if (id !== inspectionId) return;
     parseError.value = err instanceof Error ? err.message : String(err);
   } finally {
-    inspecting.value = false;
+    if (id === inspectionId) inspecting.value = false;
   }
 }
 
@@ -177,11 +238,18 @@ async function confirmImport() {
         {{ t('admin.strategy.hubImportReadonly') }}
       </p>
 
+      <div v-if="!rawText && !remoteUrl" class="hub-upload-row">
+        <span>{{ t('admin.strategy.hubExamples') }}</span>
+        <button v-for="slug in ['ema', 'rsi']" :key="slug" type="button" class="btn btn-ghost btn-sm"
+          :disabled="inspecting || importing" @click="inspectExample('astra-examples/' + slug + '-4h')">
+          {{ slug.toUpperCase() }} 4H
+        </button>
+      </div>
       <div class="hub-upload-row">
         <label class="btn btn-ghost btn-sm hub-file-btn">
           <Upload :size="14" />
           <span>{{ t('admin.strategy.hubImportFileLabel') }}</span>
-          <input type="file" accept=".astra,.json,application/json" class="sr-only" @change="onFileSelected" />
+          <input type="file" :disabled="inspecting || importing" accept=".astra,.json,application/json" class="sr-only" @change="onFileSelected" />
         </label>
         <button type="button" class="btn btn-primary btn-sm" :disabled="inspecting || !rawText.trim()" @click="inspect">
           <ShieldCheck :size="14" />
@@ -192,6 +260,8 @@ async function confirmImport() {
       <div class="hub-url-row">
         <input
           v-model="remoteUrl"
+          :disabled="inspecting || importing"
+          @input="report = null"
           type="url"
           class="field mono"
           :aria-label="t('admin.strategy.hubImportUrlLabel')"
@@ -206,6 +276,7 @@ async function confirmImport() {
         <span class="hub-label">{{ t('admin.strategy.hubImportPasteLabel') }}</span>
         <textarea
           v-model="rawText"
+          :disabled="inspecting || importing"
           class="field mono"
           rows="6"
           spellcheck="false"
@@ -237,6 +308,38 @@ async function confirmImport() {
             <span class="hub-label">{{ t('admin.strategy.hubImportMetaHash') }}</span>
             <span class="mono">{{ report.canonical_sha256 ? report.canonical_sha256.slice(0, 16) : '—' }}</span>
           </div>
+        </div>
+
+        <details v-if="history.length">
+          <summary>
+            {{ t('admin.strategy.hubLocalHistory') }} ({{ history.length }})
+            <span v-if="updateAvailable" class="badge badge-accent">{{ t('admin.strategy.hubNewerVersion') }}</span>
+          </summary>
+          <ul class="hub-list">
+            <li v-for="entry in history" :key="entry.id" class="mono">
+              {{ entry.source_meta?.package_version }} · {{ entry.name }} · {{ entry.id.slice(0, 8) }}
+              <span v-if="entry.source_meta?.canonical_sha256 === report.canonical_sha256">{{ t('admin.strategy.hubSameContent') }}</span>
+            </li>
+          </ul>
+        </details>
+        <div v-if="report.signature_status" class="hub-alert" :class="report.signature_status === 'verified' ? 'is-info' : 'is-warn'">
+          {{ report.package_id }} · {{ t(`admin.strategy.hubSignature.${report.signature_status}`) }}
+        </div>
+        <div v-if="report.compatibility?.edition" class="hub-alert is-info">
+          <strong>{{ report.metadata?.name }} · {{ report.compatibility.edition.toUpperCase() }}</strong>
+          <div>{{ t(report.compatibility.venue_compatible ? 'admin.strategy.hubVenueListed' : 'admin.strategy.hubVenueReview') }}</div>
+          <div v-if="report.compatibility.requires_llm">
+            {{ t(report.compatibility.llm_ready ? 'admin.strategy.hubModelReady' : 'admin.strategy.hubModelMissing') }}
+          </div>
+          <div v-if="report.compatibility.features?.length" class="mono">
+            {{ t('admin.strategy.hubFeatures') }} · {{ report.compatibility.features.join(', ') }}
+          </div>
+          <div v-if="report.compatibility.playbooks?.length" class="mono">
+            {{ t('admin.strategy.hubPlaybooks') }} · {{ report.compatibility.playbooks.join(', ') }}
+          </div>
+        </div>
+        <div v-if="report.summary?.has_custom_instruction || report.summary?.has_embedded_prompt || report.kind === 'prompt'" class="hub-alert is-warn">
+          {{ t('admin.strategy.hubPromptReview') }}
         </div>
 
         <div v-if="report.symbol_localization?.replacements > 0" class="hub-alert is-info">
@@ -286,25 +389,12 @@ async function confirmImport() {
         </div>
 
         <div v-if="report.ok" class="hub-options">
-          <div class="hub-url-row">
-        <input
-          v-model="remoteUrl"
-          type="url"
-          class="field mono"
-          :aria-label="t('admin.strategy.hubImportUrlLabel')"
-          :placeholder="t('admin.strategy.hubImportUrlPlaceholder')"
-        />
-        <button type="button" class="btn btn-ghost btn-sm" :disabled="inspecting || !remoteUrl.trim()" @click="inspectFromUrl">
-          <span>{{ t('admin.strategy.hubImportUrlFetchBtn') }}</span>
-        </button>
-      </div>
-
-      <label class="hub-field">
+          <label class="hub-field">
             <span class="hub-label">{{ t('admin.strategy.hubImportNameOverride') }}</span>
             <input v-model="nameOverride" class="field" maxlength="80" :placeholder="report.metadata?.name || ''" />
           </label>
           <label class="hub-check">
-            <input v-model="localizeSymbols" type="checkbox" />
+            <input v-model="localizeSymbols" @change="inspect" type="checkbox" />
             <span>{{ t('admin.strategy.hubImportOptLocalize') }}</span>
           </label>
           <label v-if="report.kind === 'strategy' && report.summary?.has_embedded_prompt" class="hub-check">
@@ -335,6 +425,7 @@ async function confirmImport() {
 </template>
 
 <style scoped>
+.hub-file-btn:has(.sr-only:disabled) { opacity: 0.55; cursor: not-allowed; }
 .hub-modal-body {
   display: grid;
   gap: var(--ds-space-3);

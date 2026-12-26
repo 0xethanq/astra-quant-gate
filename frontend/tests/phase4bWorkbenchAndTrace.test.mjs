@@ -143,3 +143,189 @@ test('Phase 4B frontend views wire all Workbench, Trace, Attribution, and Deep-L
   assert.match(ledger, /mfe_r/);
   assert.match(ledger, /name: 'admin-logs-decisions', query: \{ cycle_id:/);
 });
+
+test('setting review distinguishes removal, null, empty strings and literal path characters', () => {
+  const before = { 'rule.limit': null, rule: { limit: 1 }, list: [] };
+  const after = { rule: { limit: '1' }, list: {}, added: '' };
+  const rows = wbLogic.changedSettings([{ field: 'policy', before, after }]);
+  assert.deepEqual(rows.map(row => [
+    row.field, wbLogic.formatSettingValue(row.before), wbLogic.formatSettingValue(row.after),
+  ]), [
+    ['policy["rule.limit"]', 'null', '—'],
+    ['policy.rule.limit', '1', '"1"'],
+    ['policy.list', '[]', '{}'],
+    ['policy.added', '—', '""'],
+  ]);
+});
+
+test('strategy review isolates changed rule values and removed conditions', () => {
+  const before = { long: [{ op: '>', value: 5 }, { op: '<', value: 8 }], short: [] };
+  const after = { short: [], long: [{ op: '>', value: 0 }] };
+  assert.deepEqual(wbLogic.changedSettings([{ field: 'rules', before, after }]), [
+    { field: 'rules.long[0].value', before: 5, after: 0 },
+    { field: 'rules.long[1]', before: before.long[1], after: undefined },
+  ]);
+});
+
+test('publish review chooses the latest matching account evaluation regardless of return order', () => {
+  const older = { candidate_version_id: 'new', account_key: 'demo', cycles_evaluated: 3, last_step_at_ms: 100, virtual_return_pct: 8 };
+  const newer = { ...older, last_step_at_ms: 200, virtual_return_pct: -2 };
+  const foreign = { ...older, last_step_at_ms: 300, account_key: 'live' };
+  const report = { ...older, arms: [foreign, older, newer] };
+  assert.equal(wbLogic.shadowEvidence(report, 'new', 'demo'), newer);
+  assert.equal(wbLogic.shadowEvidence(report, 'new', 'unknown'), undefined);
+  assert.equal(wbLogic.shadowEvidence({ ...older, last_step_at_ms: null }, 'new', 'demo'), undefined);
+});
+
+test('publish review never attributes another candidate or empty run to the selected strategy', () => {
+  const arm = { account_key: 'demo', last_step_at_ms: 100, candidate_version_id: 'new', cycles_evaluated: 4, virtual_return_pct: 0 };
+  const report = { candidate_version_id: 'old', cycles_evaluated: 50, arms: [arm] };
+  assert.equal(wbLogic.shadowEvidence(report, 'other', 'demo'), undefined);
+  assert.equal(wbLogic.shadowEvidence(report, 'new', 'demo'), arm);
+  assert.equal(wbLogic.shadowEvidence({ ...arm, cycles_evaluated: 0 }, 'new', 'demo'), undefined);
+});
+
+test('replay defaults use the last closed UTC day across server midnight', () => {
+  const now = Date.parse('2026-01-01T00:30:00+08:00');
+  assert.deepEqual(wbLogic.utcReplayDay(now - 86_400_000), { start: '2025-12-30', end: '2025-12-31' });
+  const source = readFileSync(path.join(SRC, 'views/admin/strategy/StrategyWorkbenchTab.vue'), 'utf8');
+  assert.match(source, /utcReplayDay\(Date.now\(\) - 86_400_000\)/);
+  assert.doesNotMatch(source, /watch\(serverBusinessTz/);
+});
+
+test('cycle replay uses exclusive UTC bounds and rejects missing versions', () => {
+  const stamp = String(Date.parse('2024-02-29T23:59:59.999Z'));
+  const versions = [{ id: 'saved' }];
+  assert.deepEqual(wbLogic.replayWindow('saved', stamp, versions), {
+    version: 'saved', start: '2024-02-29', end: '2024-03-01',
+  });
+  assert.equal(wbLogic.replayWindow('gone', stamp, versions), null);
+  assert.equal(wbLogic.replayWindow('saved', 'NaN', versions), null);
+});
+
+test('regime comparison aligns disjoint samples without treating missing evidence as zero', () => {
+  const flat = { trades: 1, win_rate_pct: 0, net_pnl_usdt: 0 };
+  const arms = ['TREND', 'RANGE'].map(key => ({ breakdown: { by_regime: { [key]: flat } } }));
+  assert.deepEqual(wbLogic.regimeRows(arms), [
+    { regime: 'RANGE', buckets: [undefined, flat] },
+    { regime: 'TREND', buckets: [flat, undefined] },
+  ]);
+});
+
+test('package update notice compares stable versions for the exact package only', () => {
+  const match = { source_meta: { package_id: 'lab/one', package_version: '1.0.9' } };
+  assert.deepEqual(wbLogic.packageHistory([{}, match], 'lab/one'), [match]);
+  assert.deepEqual(wbLogic.packageHistory([{}, match], undefined), []);
+  assert.equal(wbLogic.isNewerRelease('1.0.10', ['1.0.9']), true);
+  assert.equal(wbLogic.isNewerRelease('1.0.10', ['1.0.9', '1.0.11']), false);
+  assert.equal(wbLogic.isNewerRelease('1.1.0-beta', ['1.0.9']), false);
+});
+
+test('favorites keep release order within each group without changing the workbench data', () => {
+  const versions = ['a', 'b', 'c', 'd'].map(id => ({ id }));
+  const options = wbLogic.favoritesFirst(versions, ['d', 'missing', 'b']);
+  assert.deepEqual(options.map(v => v.id), ['b', 'd', 'a', 'c']);
+  assert.deepEqual(versions.map(v => v.id), ['a', 'b', 'c', 'd']);
+});
+
+test('strategy history is cleared when the same ID is inspected as a different package kind', () => {
+  const src = readFileSync(path.join(SRC, 'views/admin/strategy/StrategyPackageImportModal.vue'), 'utf8');
+  assert.match(src, /strategyId = computed\(\(\) => report.value\?\.kind === 'strategy' \? report.value.package_id : undefined\)/);
+  assert.match(src, /watch\(strategyId,/);
+  assert.match(src, /packageHistory\(localVersions.value, strategyId.value\)/);
+});
+
+test('decision markers group nearby fills and retain timeline numbers across chart edges', () => {
+  const events = [-1, 0, 10, 60, 479, 480].map(x => ({ ms: x * 90000 }));
+  assert.deepEqual(wbLogic.marketMarkerGroups(events, 0), [
+    { x: 0, first: 2, last: 3 },
+    { x: 60, first: 4, last: 4 },
+    { x: 479, first: 5, last: 5 },
+  ]);
+});
+
+test('replay attribution requires both the current account and requested job', () => {
+  const job = { id: 'run-a', account_scope: 'demo' };
+  assert.equal(wbLogic.matchesReplay(job, 'run-a', 'demo'), true);
+  assert.equal(wbLogic.matchesReplay(job, 'run-b', 'demo'), false);
+  assert.equal(wbLogic.matchesReplay(job, 'run-a', 'live'), false);
+  assert.equal(wbLogic.matchesReplay({ id: 'run-a' }, 'run-a', undefined), false);
+});
+
+test('activation review prefers matched runs without mixing accounts or changing history', () => {
+  const job = (id, version_ids) => ({ id, account_scope: 'demo', status: 'completed', request: { version_ids } });
+  const jobs = [
+    job('single', ['candidate']), job('other', ['active']),
+    { ...job('live', ['active', 'candidate']), account_scope: 'live' },
+    { ...job('failed', ['active', 'candidate']), status: 'failed' },
+    job('pair', ['candidate', 'active']),
+  ];
+  const ids = base => wbLogic.reviewJobs(jobs, 'demo', 'candidate', base).map(run => run.id);
+  assert.deepEqual(ids('active'), ['pair', 'single']);
+  assert.deepEqual(ids(null), ['single', 'pair']);
+  assert.equal(jobs[0].id, 'single');
+});
+
+test('activation review rejects stale account, baseline, candidate or job responses', () => {
+  const result = { account_scope: 'demo', baseline: { id: 'base' }, candidate: { id: 'next' }, replay: { job_id: 'run' } };
+  const matches = data => wbLogic.reviewMatches(data, 'demo', 'base', 'next', 'run');
+  assert.equal(matches(result), true);
+  assert.equal(matches({ ...result, baseline: null }), false);
+  assert.equal(matches({ ...result, account_scope: 'live' }), false);
+  assert.equal(matches({ ...result, candidate: { id: 'other' } }), false);
+  assert.equal(matches({ ...result, replay: { job_id: 'old' } }), false);
+  assert.equal(wbLogic.reviewMatches({ ...result, baseline: null, replay: null }, 'demo', null, 'next', ''), true);
+});
+
+test('every review evidence gap and metric has English and Chinese labels', async () => {
+  const { enAdminStrategy } = await import('../src/locales/en/admin/strategy.ts');
+  const { zhAdminStrategy } = await import('../src/locales/zh/admin/strategy.ts');
+  for (const locale of [enAdminStrategy, zhAdminStrategy]) {
+    for (const gap of ['replay', 'shadow', 'incomplete', 'venue', 'candidate', 'baseline', 'news', 'market', 'dates', 'costs', 'windows', 'trades']) {
+      assert.ok(locale.reviewGaps[gap]?.trim(), gap);
+    }
+    for (const metric of ['workbenchNet', 'workbenchDrawdown', 'workbenchTrades', 'workbenchFees', 'workbenchModelCost']) {
+      assert.ok(locale[metric]?.trim(), metric);
+    }
+    assert.ok(locale.hubSignature.verified && locale.hubSignature.unsigned);
+  }
+});
+
+test('activation sends the reviewed job and revision only after confirmation', async () => {
+  const { stripTypeScriptTypes } = await import('node:module');
+  const { runInNewContext } = await import('node:vm');
+  const src = readFileSync(path.join(SRC, 'views/admin/strategy/StrategyWorkbenchTab.vue'), 'utf8');
+  const code = stripTypeScriptTypes(src.slice(src.indexOf('async function activate('), src.indexOf('async function executeRollback')));
+  const calls = [];
+  let confirmed = false;
+  const state = { value: { account_mode: 'demo', active_version: 'a', account_scope: 'test' } };
+  const activate = runInNewContext(code + '\nactivate', {
+    props: { isSuperadmin: true }, state, selected: { value: 'b' }, chosen: { value: { id: 'b' } },
+    mounted: true, perform: fn => fn(), t: key => key, ask: async () => confirmed, root: '/workbench',
+    api: async (url, opts) => calls.push([url, JSON.parse(opts.body)]), load() {}, emit() {}, toast: { ok() {} },
+  });
+  const review = { account_scope: 'test', candidate: { id: 'b' }, baseline: { id: 'a' }, review_id: 'review', job_id: 'job', gaps: ['shadow'] };
+  await activate(review);
+  assert.equal(calls.length, 0);
+  confirmed = true;
+  await activate(review);
+  assert.deepEqual(calls, [['/workbench/activation', {
+    account_scope: 'test', version_id: 'b', expected_version: 'a', review_id: 'review', job_id: 'job',
+  }]]);
+  state.value.account_scope = 'other';
+  await assert.rejects(activate(review), /reviewError/);
+  assert.equal(calls.length, 1);
+});
+
+test('review drafts stay local to a matching parent and only cite its own evidence', () => {
+  const version = { id: 'v', mode: 'quant_pure', name: 'EMA' };
+  const state = { versions: [version], account_scope: 'a' };
+  const review = { candidate: version, account_scope: 'a', gaps: ['shadow'], review_id: 'f'.repeat(64),
+    replay: { arms: [{ version_id: 'base', total_trades: 99 }, { version_id: 'v', total_trades: 0 }] } };
+  const draft = wbLogic.improvementDraft(review, state, 'repeat');
+  assert.equal(draft.parent, 'v');
+  assert.match(draft.hypothesis, /repeat.*DD=— N=0.*shadow/);
+  assert.doesNotMatch(draft.hypothesis, /99/);
+  assert.equal(wbLogic.improvementDraft(review, { ...state, account_scope: 'b' }, ''), null);
+  assert.equal(wbLogic.improvementDraft(review, { ...state, versions: [] }, ''), null);
+});
