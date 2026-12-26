@@ -156,7 +156,7 @@ jobs:
       - name: Backend diff smell ratchet (PR only)
         if: github.event_name == 'pull_request'
         run: |
-          git fetch origin "${{ github.base_ref }}" --depth=1 || true
+          git fetch origin "${{ github.base_ref }}" --depth=1
           python tools/ci_diff_ratchet.py --repo . --diff "origin/${{ github.base_ref }}" --strict
 
   docker-build:
