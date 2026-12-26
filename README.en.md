@@ -9,11 +9,15 @@
 [![Python](https://img.shields.io/badge/Python-3.14-3776AB?style=flat-square&logo=python&logoColor=white)](https://python.org)
 [![Vue 3](https://img.shields.io/badge/Vue-3.5_+_Vite_8-4FC08D?style=flat-square&logo=vuedotjs&logoColor=white)](https://vuejs.org)
 
-**English** · [简体中文](README.md) · [Live Terminal](https://gate.astraquant.top/) · [3-Site Portal](https://astraquant.top/en/) · [20% Fee Rebate](https://www.gate.com/share/MCHDBKYF) · [TradeSkill CLI](https://tradeskill.si/en/exchanges/gate.html)
+[Decisions](https://gate.astraquant.top/decisions) · [Ledger](https://gate.astraquant.top/ledger) · [Docs](https://gate.astraquant.top/docs) · [简体中文](README.md)
 
 </div>
 
 ---
+
+## Follow a trade
+
+Start with a contract in the read-only decisions view, then check fills and fees in the ledger. On your own instance, open Strategy Plaza to inspect [VWAP reclaim](backend/docs/STRATEGY_STARTERS.md). AI reviews the 15m setup. A stale quote can block entry even after approval. Imported presets stay inactive.
 
 ## Overview
 
@@ -50,7 +54,7 @@ For host-side pinned upgrades, see [Stable release guide](backend/docs/STABLE_RE
 
 ## Gate Invitation & Opt-In Attribution
 
-- **Official 20% Fee Rebate**: Register an isolated bot account via [gate.com/share/MCHDBKYF](https://www.gate.com/share/MCHDBKYF) (code `MCHDBKYF`). Existing accounts work unchanged.
+- **Optional referral**: The project owner may receive a share of fees. Check current terms before registering via [gate.com/share/MCHDBKYF](https://www.gate.com/share/MCHDBKYF) (code `MCHDBKYF`). Existing accounts work unchanged.
 - **Opt-In Channel Attribution**: Orders attach `X-Gate-Channel-Id` **only** when explicitly enabled by the operator and `ASTRA_GATE_CHANNEL_ID` is configured.
 
 ---

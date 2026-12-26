@@ -9,11 +9,15 @@
 [![Python](https://img.shields.io/badge/Python-3.14-3776AB?style=flat-square&logo=python&logoColor=white)](https://python.org)
 [![Vue 3](https://img.shields.io/badge/Vue-3.5_+_Vite_8-4FC08D?style=flat-square&logo=vuedotjs&logoColor=white)](https://vuejs.org)
 
-**简体中文** · [English](README.en.md) · [实盘终端](https://gate.astraquant.top/) · [三站门户](https://astraquant.top/) · [20% 官方返佣](https://www.gatewebsite.com/share/MCHDBKYF) · [TradeSkill 技能库](https://tradeskill.si/exchanges/gate.html)
+[AI 决策](https://gate.astraquant.top/decisions) · [交易台账](https://gate.astraquant.top/ledger) · [使用文档](https://gate.astraquant.top/docs) · [English](README.en.md)
 
 </div>
 
 ---
+
+## 从信号到成交
+
+在只读看板选一条 AI 决策，到交易台账核对成交和费用。自托管后，可在策略广场查看[顺势回踩](backend/docs/STRATEGY_STARTERS.md)的因子和提示词。即使 AI 放行，信号过期也会拦截开仓。导入预设不会自动启用。
 
 ## 核心特性
 
@@ -50,7 +54,7 @@ ASTRA_BUILD_REVISION="$(git rev-parse HEAD)" docker compose up -d --build
 
 ## Gate 官方返佣与自愿渠道归因
 
-- **20% 手续费返佣**：[gatewebsite.com/share/MCHDBKYF](https://www.gatewebsite.com/share/MCHDBKYF) · [国际站](https://www.gate.com/share/MCHDBKYF)（邀请码 `MCHDBKYF`），老账号可直接使用。
+- **可选邀请链接**：项目方可能获得手续费分成，具体规则以交易所页面为准。[gatewebsite.com/share/MCHDBKYF](https://www.gatewebsite.com/share/MCHDBKYF) · [国际站](https://www.gate.com/share/MCHDBKYF)（邀请码 `MCHDBKYF`），老账号可直接使用。
 - **自愿渠道归因**：仅当管理员显式开启且配置 `ASTRA_GATE_CHANNEL_ID` 时，写单请求头才附带 `X-Gate-Channel-Id`。
 
 ---
