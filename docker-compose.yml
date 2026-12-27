@@ -18,8 +18,8 @@ services:
         ASTRA_OFFICIAL_BUILD: ${ASTRA_OFFICIAL_BUILD:-0}
         CF_WEB_ANALYTICS_TOKEN: ${CF_WEB_ANALYTICS_TOKEN:-}
         ASTRA_BUILD_REVISION: ${ASTRA_BUILD_REVISION:-}
-    image: ${ASTRA_IMAGE:-astraquant:latest}
-    container_name: astraquant-backend
+    image: ${ASTRA_IMAGE:-astraquant:gate}
+    container_name: astraquant-gate-backend
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
@@ -30,7 +30,7 @@ services:
         max-file: "5"
     command: ["backend"]
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${ASTRA_HOST_PORT:-8081}:8080"
     networks:
       default: {}
       metrics:
@@ -87,8 +87,8 @@ services:
         ASTRA_OFFICIAL_BUILD: ${ASTRA_OFFICIAL_BUILD:-0}
         CF_WEB_ANALYTICS_TOKEN: ${CF_WEB_ANALYTICS_TOKEN:-}
         ASTRA_BUILD_REVISION: ${ASTRA_BUILD_REVISION:-}
-    image: ${ASTRA_IMAGE:-astraquant:latest}
-    container_name: astraquant-gateway
+    image: ${ASTRA_IMAGE:-astraquant:gate}
+    container_name: astraquant-gate-gateway
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true

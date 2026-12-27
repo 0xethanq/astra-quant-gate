@@ -227,3 +227,108 @@ class OneClickLauncherTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_setup_preserves_settings_and_refuses_compose_reinitialization(tmp_path):
+    import os
+    import shutil
+    import sys
+
+    root = tmp_path / "backend"
+    (root / "scripts").mkdir(parents=True)
+    shutil.copy(ROOT / "scripts/setup_wizard.py", root / "scripts")
+    shutil.copy(ROOT / "env.example", root)
+    env = {"PYTHONPATH": str(ROOT), "PATH": os.environ["PATH"]}
+    command = [sys.executable, "-S", "scripts/setup_wizard.py", "--non-interactive"]
+    subprocess.run(command, cwd=root, env=env, check=True, timeout=20)
+    config = root / ".env"
+    values = dict(line.split("=", 1) for line in config.read_text().splitlines() if "=" in line)
+    assert values["ASTRA_TRADING_PAUSED"] == "1"
+    assert not values["LLM_API_KEY"]
+    assert len(values["ASTRA_ADMIN_TOKEN"]) == 24
+    custom = config.read_text().replace("ASTRA_TRADING_PAUSED=1", "ASTRA_TRADING_PAUSED=0")
+    custom = re.sub(r"(?m)^LLM_MODEL=.*", "LLM_MODEL=local-model", custom)
+    config.write_text(custom)
+    config.chmod(0o644)
+    subprocess.run(command, cwd=root, env=env, check=True, timeout=20)
+    assert config.read_text() == custom
+    if os.name == "posix":
+        assert config.stat().st_mode & 0o777 == 0o600
+    (root / "config").mkdir()
+    (root / "config/.env").touch()
+    assert subprocess.run(command, cwd=root, env=env, timeout=20).returncode != 0
+    assert config.read_text() == custom
+
+
+def test_custom_data_dir_preserves_vault_across_checkouts(tmp_path):
+    import os
+    import shutil
+    import sys
+
+    env = {"PATH": os.environ["PATH"], "ASTRA_DATA_DIR": str(tmp_path)}
+    for index, code in enumerate((
+        "s.save_secrets({'LLM_API_KEY': 'integration-test'})",
+        "assert s.load_secrets()['LLM_API_KEY'] == 'integration-test'",
+    )):
+        checkout = tmp_path / str(index)
+        for package in ("astra_backend", "astra_gateway", "scripts"):
+            shutil.copytree(ROOT / package, checkout / package, ignore=shutil.ignore_patterns("__pycache__"))
+        env["PYTHONPATH"] = str(checkout)
+        subprocess.run([sys.executable, "-c", "from astra_gateway import secrets as s; " + code],
+                       cwd=tmp_path, env=env, check=True, timeout=20)
+    assert (tmp_path / ".astra_secret_key").is_file()
+    assert (tmp_path / "astra_secrets.enc").is_file()
+
+
+def test_restart_rejects_invalid_pins_before_starting_services(tmp_path: Path) -> None:
+    import json
+    import os
+
+    revision = "a" * 40
+    release = f".astra-release-{revision}.yml"
+    (tmp_path / release).touch()
+    (tmp_path / "docker-compose.yml").touch()
+    backend = tmp_path / "backend"
+    backend.mkdir()
+    (backend / ".env").touch()
+    state = tmp_path / ".astra-deploy"
+    state.mkdir()
+    (state / "current").write_text(revision)
+    docker = tmp_path / "docker"
+    docker.write_text("""#!/bin/sh
+case "$*" in
+    "image inspect "*revision*) echo "$REVISION" ;;
+    "image inspect "*edition*) echo okx ;;
+    "compose config --format json") cat config.json ;;
+    *) echo "$*" >> unexpected; exit 1 ;;
+esac
+""")
+    docker.chmod(0o700)
+    env = {"PATH": f"{tmp_path}:{os.environ['PATH']}"}
+    pins = f"COMPOSE_FILE={release}\nASTRA_IMAGE=local:test\nASTRA_EDITION=okx\n"
+    volumes = [
+        {"target": f"/app/backend/{name}", "source": str(backend / name)}
+        for name in ("config", "data", "logs", "backups")
+    ]
+    service = {
+        "image": "local:test",
+        "environment": {"ASTRA_EDITION": "okx"},
+        "volumes": [*volumes, {"target": "/run/astra/env.seed", "source": str(backend / ".env")}],
+    }
+    for settings, sha, changes, error in (
+        ("#" + pins, revision, {}, "Restore the pinned"),
+        (pins, "b" * 40, {}, "Image revision mismatch"),
+        (pins, revision, {"image": "other"}, "matching images"),
+        (pins, revision, {"environment": {"ASTRA_EDITION": "other"}}, "Target edition changed"),
+        (pins, revision, {"volumes": volumes}, "configuration seed changed"),
+        (pins, revision, {"volumes": service["volumes"][1:]}, "storage mount changed"),
+    ):
+        (tmp_path / ".env").write_text(settings)
+        services = {"backend": service, "gateway": {**service, **changes}}
+        (tmp_path / "config.json").write_text(json.dumps({"services": services}))
+        result = subprocess.run(
+            ["bash", ROOT / "deploy/docker-release.sh", "restart"],
+            cwd=tmp_path, env={**env, "REVISION": sha}, timeout=10, capture_output=True, text=True,
+        )
+        assert result.returncode != 0 and error in result.stderr, result.stderr
+        assert not (tmp_path / "unexpected").exists()

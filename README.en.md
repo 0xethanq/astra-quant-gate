@@ -2,9 +2,9 @@
 
 # AstraQuant · Gate Edition
 
-**Self-hosted 24/7 Gate.io V4 USDT-M perpetuals AI quant terminal (`v1.5.3`)**
+**Self-hosted 24/7 Gate.io V4 USDT-M perpetuals AI quant terminal (`v1.6.0`)**
 
-[![Version-v1.5.3](https://img.shields.io/badge/Version-v1.5.3_GA-FF5E2B?style=flat-square)](https://gate.astraquant.top/)
+[![Version-v1.6.0](https://img.shields.io/badge/Version-v1.6.0_GA-FF5E2B?style=flat-square)](https://gate.astraquant.top/)
 [![Exchange](https://img.shields.io/badge/Exchange-Gate_V4_API-2354E6?style=flat-square)](https://www.gate.com/share/MCHDBKYF)
 [![Python](https://img.shields.io/badge/Python-3.14-3776AB?style=flat-square&logo=python&logoColor=white)](https://python.org)
 [![Vue 3](https://img.shields.io/badge/Vue-3.5_+_Vite_8-4FC08D?style=flat-square&logo=vuedotjs&logoColor=white)](https://vuejs.org)
@@ -42,11 +42,15 @@ git clone --branch "$TAG" --single-branch https://github.com/0xethanq/astra-quan
 
 cp backend/env.example backend/.env
 chmod 600 backend/.env
-# Set a unique ASTRA_ADMIN_TOKEN, LLM key, and Gate API Key + Secret (no passphrase) in backend/.env
-ASTRA_BUILD_REVISION="$(git rev-parse HEAD)" docker compose up -d --build
+# Set ASTRA_ADMIN_TOKEN (12–128 characters with letters and digits). Keep trading paused.
+${EDITOR:-vi} backend/.env
+ASTRA_BUILD_REVISION="$(git rev-parse HEAD)" docker compose up -d --build --wait
+curl -fsS http://127.0.0.1:8081/api/v1/health
 ```
 
-[1.5.3 · Features and upgrade notes](backend/docs/INSIGHTS.md)
+Sign in as `admin` at http://127.0.0.1:8081/admin/login. Verify the account, model and gateway before enabling entries. Edit `backend/config/.env` after first boot. See [recovery](RECOVERY_GUIDE.md).
+
+[1.6.0 · Features and upgrade notes](backend/docs/INSIGHTS.md)
 
 For host-side pinned upgrades, see [Stable release guide](backend/docs/STABLE_RELEASES.md).
 

@@ -2,9 +2,9 @@
 
 # AstraQuant · Gate 专版
 
-**面向 Gate.io V4 USDT 永续合约的自托管 AI 量化决策与执行终端（`v1.5.3`）**
+**面向 Gate.io V4 USDT 永续合约的自托管 AI 量化决策与执行终端（`v1.6.0`）**
 
-[![Version-v1.5.3](https://img.shields.io/badge/Version-v1.5.3_GA-FF5E2B?style=flat-square)](https://gate.astraquant.top/)
+[![Version-v1.6.0](https://img.shields.io/badge/Version-v1.6.0_GA-FF5E2B?style=flat-square)](https://gate.astraquant.top/)
 [![Exchange](https://img.shields.io/badge/Exchange-Gate_V4_API-2354E6?style=flat-square)](https://www.gatewebsite.com/share/MCHDBKYF)
 [![Python](https://img.shields.io/badge/Python-3.14-3776AB?style=flat-square&logo=python&logoColor=white)](https://python.org)
 [![Vue 3](https://img.shields.io/badge/Vue-3.5_+_Vite_8-4FC08D?style=flat-square&logo=vuedotjs&logoColor=white)](https://vuejs.org)
@@ -42,11 +42,15 @@ git clone --branch "$TAG" --single-branch https://github.com/0xethanq/astra-quan
 
 cp backend/env.example backend/.env
 chmod 600 backend/.env
-# 首次启动前设置唯一的 ASTRA_ADMIN_TOKEN、LLM Key 与 Gate 双钥（无需 Passphrase）
-ASTRA_BUILD_REVISION="$(git rev-parse HEAD)" docker compose up -d --build
+# 设置 ASTRA_ADMIN_TOKEN（12–128 位，包含字母和数字），保持暂停开仓。
+${EDITOR:-vi} backend/.env
+ASTRA_BUILD_REVISION="$(git rev-parse HEAD)" docker compose up -d --build --wait
+curl -fsS http://127.0.0.1:8081/api/v1/health
 ```
 
-[1.5.3 正式版功能与升级说明](backend/docs/INSIGHTS.md)
+在 http://127.0.0.1:8081/admin/login 使用 admin 登录，核实账户、模型和网关后再开启交易。首次启动后编辑 `backend/config/.env`，详见[恢复手册](RECOVERY_GUIDE.md)。
+
+[1.6.0 正式版功能与升级说明](backend/docs/INSIGHTS.md)
 
 宿主机升级流程见 [稳定版发布与宿主机升级](backend/docs/STABLE_RELEASES.md)。
 

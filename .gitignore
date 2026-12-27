@@ -192,3 +192,6 @@ backend/deploy/observability/metrics_token
 /.trellis/
 
 /backend/config/
+
+/.astra-deploy/
+/.astra-release-*.yml
