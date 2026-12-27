@@ -2,9 +2,9 @@
 
 # AstraQuant · Gate Edition
 
-**Self-hosted 24/7 Gate.io V4 USDT-M perpetuals AI quant terminal (`v1.6.0`)**
+**Self-hosted 24/7 Gate.io V4 USDT-M perpetuals AI quant terminal (`v1.6.1`)**
 
-[![Version-v1.6.0](https://img.shields.io/badge/Version-v1.6.0_GA-FF5E2B?style=flat-square)](https://gate.astraquant.top/)
+[![Version-v1.6.1](https://img.shields.io/badge/Version-v1.6.1_GA-FF5E2B?style=flat-square)](https://gate.astraquant.top/)
 [![Exchange](https://img.shields.io/badge/Exchange-Gate_V4_API-2354E6?style=flat-square)](https://www.gate.com/share/MCHDBKYF)
 [![Python](https://img.shields.io/badge/Python-3.14-3776AB?style=flat-square&logo=python&logoColor=white)](https://python.org)
 [![Vue 3](https://img.shields.io/badge/Vue-3.5_+_Vite_8-4FC08D?style=flat-square&logo=vuedotjs&logoColor=white)](https://vuejs.org)
@@ -50,7 +50,7 @@ curl -fsS http://127.0.0.1:8081/api/v1/health
 
 Sign in as `admin` at http://127.0.0.1:8081/admin/login. Verify the account, model and gateway before enabling entries. Edit `backend/config/.env` after first boot. See [recovery](RECOVERY_GUIDE.md).
 
-[1.6.0 · Features and upgrade notes](backend/docs/INSIGHTS.md)
+[1.6.1 · Features and upgrade notes](backend/docs/INSIGHTS.md)
 
 For host-side pinned upgrades, see [Stable release guide](backend/docs/STABLE_RELEASES.md).
 
