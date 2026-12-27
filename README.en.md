@@ -2,9 +2,9 @@
 
 # AstraQuant · Gate Edition
 
-**Self-hosted 24/7 Gate.io V4 USDT-M perpetuals AI quant terminal (`v1.5.2`)**
+**Self-hosted 24/7 Gate.io V4 USDT-M perpetuals AI quant terminal (`v1.5.3`)**
 
-[![Version-v1.5.2](https://img.shields.io/badge/Version-v1.5.2_GA-FF5E2B?style=flat-square)](https://gate.astraquant.top/)
+[![Version-v1.5.3](https://img.shields.io/badge/Version-v1.5.3_GA-FF5E2B?style=flat-square)](https://gate.astraquant.top/)
 [![Exchange](https://img.shields.io/badge/Exchange-Gate_V4_API-2354E6?style=flat-square)](https://www.gate.com/share/MCHDBKYF)
 [![Python](https://img.shields.io/badge/Python-3.14-3776AB?style=flat-square&logo=python&logoColor=white)](https://python.org)
 [![Vue 3](https://img.shields.io/badge/Vue-3.5_+_Vite_8-4FC08D?style=flat-square&logo=vuedotjs&logoColor=white)](https://vuejs.org)
@@ -21,12 +21,12 @@ Start with a contract in the read-only decisions view, then check fills and fees
 
 ## Overview
 
-**AstraQuant Gate Edition** is a single-venue, self-hosted trading and operations terminal engineered natively for **Gate.io V4 USDT-Settled Perpetual Futures** (`BTC_USDT`, `ETH_USDT`, `SOL_USDT`, ...).
+**AstraQuant Gate Edition** is a single-venue, self-hosted trading terminal for **Gate.io V4 USDT-Settled Perpetual Futures** (`BTC_USDT`, `ETH_USDT`, `SOL_USDT`, ...).
 
-- **Native Gate V4 Signed REST & Market Stack**: HMAC-SHA512 request signing (`id_string` precision safe), `contract_stats` derivatives telemetry, and 7-tier microstructure factor scoring.
-- **V3 Multi-Playbook & 62 Fail-Closed Risk Guardrails**: Defaults to quant-first V3 multi-playbook routing (Zero-Token Idle + AI risk veto) and deterministic `quant_pure`, backed by an 8-tab Strategy Config (Workbench, Factor Library, Strategy Plaza, Risk & Orders, Model Council, Prompts, Memory & Review, Windows & Jobs), conversational AI Assistant with Diff rollback, and 62 physical risk checks.
-- **Independent Trigger SL/TP Protection**: Synthetic OCO lifecycle over Gate `/api/v4/futures/usdt/price_orders` with native amend, post-fill protection mounting, and automatic orphan-order cleanup on close.
-- **2-Key Single-Venue Isolation**: Uses `API Key + Secret Key` only (no passphrase) targeting `api.gateio.ws` (Live) and `fx-api-testnet.gateio.ws` (Sandbox), plus optional `ASTRA_STRICT_PROMO_MODE=1` clean mode.
+- **Gate V4 Signed REST & Market Data**: HMAC-SHA512 request signing (`id_string` safe), `contract_stats` open interest / long-short ratio, and multi-timeframe market factors.
+- **V3 Rule-First Routing & 62 Risk Parameters**: Defaults to rule-first V3 routing (skip LLM when idle + AI risk review) and rule-only `quant_pure`, with an 8-tab Strategy Config (Workbench, Factor Library, Strategy Plaza, Risk & Orders, Model Council, Prompts, Memory & Review, Windows & Jobs), AI Assistant with Diff rollback, and 62 fail-closed risk checks.
+- **Trigger SL/TP Protection**: Synthetic OCO lifecycle over Gate `/api/v4/futures/usdt/price_orders` with native amend, post-fill protection placement, and orphan-order cleanup on close.
+- **Single-Venue Credentials**: Uses `API Key + Secret Key` only (no passphrase) targeting `api.gateio.ws` (Live) and `fx-api-testnet.gateio.ws` (Sandbox), plus optional `ASTRA_STRICT_PROMO_MODE=1`.
 
 ---
 
@@ -46,7 +46,7 @@ chmod 600 backend/.env
 ASTRA_BUILD_REVISION="$(git rev-parse HEAD)" docker compose up -d --build
 ```
 
-[1.5.2 · Features and upgrade notes](backend/docs/INSIGHTS.md)
+[1.5.3 · Features and upgrade notes](backend/docs/INSIGHTS.md)
 
 For host-side pinned upgrades, see [Stable release guide](backend/docs/STABLE_RELEASES.md).
 
