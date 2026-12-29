@@ -2,6 +2,8 @@
 
 # AstraQuant · Gate 专版
 
+<a href="https://github.com/0xethanq"><img src="https://raw.githubusercontent.com/0xethanq/0xethanq/main/assets/fay.png" width="36" height="36" align="absmiddle" alt="" /> 维护者 小菲鹅 FAY</a>
+
 **面向 Gate.io V4 USDT 永续合约的自托管 AI 量化决策与执行终端（`v1.7.2`）**
 
 [![Version-v1.7.2](https://img.shields.io/badge/Version-v1.7.2_GA-FF5E2B?style=flat-square)](https://gate.astraquant.top/)

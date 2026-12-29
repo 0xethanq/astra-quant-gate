@@ -2,6 +2,8 @@
 
 # AstraQuant · Gate Edition
 
+<a href="https://github.com/0xethanq"><img src="https://raw.githubusercontent.com/0xethanq/0xethanq/main/assets/fay.png" width="36" height="36" align="absmiddle" alt="" /> Maintained by 小菲鹅 FAY</a>
+
 **Self-hosted 24/7 Gate.io V4 USDT-M perpetuals AI quant terminal (`v1.7.2`)**
 
 [![Version-v1.7.2](https://img.shields.io/badge/Version-v1.7.2_GA-FF5E2B?style=flat-square)](https://gate.astraquant.top/)
