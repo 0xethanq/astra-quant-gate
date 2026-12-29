@@ -260,57 +260,33 @@ def stop_dashboard_background_worker():
     global _BG_WORKER_RUNNING
     _BG_WORKER_RUNNING = False
 
+_CACHE_LOCK_LOOP = None
+
+
 def get_cache_lock():
-    global CACHE_LOCK
-    if CACHE_LOCK is None:
+    global CACHE_LOCK, _CACHE_LOCK_LOOP
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if CACHE_LOCK is None or (loop is not None and _CACHE_LOCK_LOOP is not loop):
         CACHE_LOCK = asyncio.Lock()
+        _CACHE_LOCK_LOOP = loop
     return CACHE_LOCK
 
 
 def _fetch_paginated_bills(*, reset_time_str: str, tz_beijing, datetime_mod, max_pages: int = 5):
     """分页拉取 OKX 近期账单（每页最多 100 条），避免成交笔数多时真实手续费被单页截断。"""
-    ok, first_page, err = _fetch_json(okx_rest.bills, limit=100)
-    if not ok:
-        return False, [], err
-    all_rows = list(first_page) if isinstance(first_page, list) else []
-    if len(all_rows) < 100:
-        return True, all_rows, ""
-    seen_ids = {str(r.get("billId")) for r in all_rows if isinstance(r, dict) and r.get("billId")}
-    cursor = str((all_rows[-1] or {}).get("billId") or "") if isinstance(all_rows[-1], dict) else ""
-    for _ in range(max(0, int(max_pages) - 1)):
-        if not cursor:
-            break
-        # 检查当前末尾时间是否已早于重置基准时间
-        try:
-            last_ts = int((all_rows[-1] or {}).get("ts", 0) or 0) / 1000.0
-            last_dt_obj = datetime_mod.datetime.fromtimestamp(last_ts, tz=tz_beijing)
-            last_dt = last_dt_obj.strftime("%Y-%m-%d %H:%M:%S")
-            reset_dt = parse_instant(reset_time_str)
-            if reset_dt is not None and last_dt_obj < reset_dt:
-                break
-            if reset_dt is None and reset_time_str and last_dt < reset_time_str:
-                break
-        except (TypeError, ValueError) as exc:
-            _logger.debug("Bills cutoff check skipped: %s", exc)
-        p_ok, page, _ = _fetch_json(okx_rest.bills, limit=100, after=cursor)
-        if not p_ok or not isinstance(page, list) or not page:
-            break
-        added = 0
-        for row in page:
-            if not isinstance(row, dict):
-                continue
-            bid = str(row.get("billId") or "")
-            if bid and bid in seen_ids:
-                continue
-            if bid:
-                seen_ids.add(bid)
-            all_rows.append(row)
-            added += 1
-        next_cursor = str((page[-1] or {}).get("billId") or "") if isinstance(page[-1], dict) else ""
-        if len(page) < 100 or added == 0 or not next_cursor or next_cursor == cursor:
-            break
-        cursor = next_cursor
-    return True, all_rows, ""
+    from astra_backend.dashboard_payload.bills import fetch_paginated_bills
+
+    return fetch_paginated_bills(
+        fetch_json=_fetch_json,
+        bills_fn=okx_rest.bills,
+        reset_time_str=reset_time_str,
+        tz_beijing=tz_beijing,
+        datetime_mod=datetime_mod,
+        max_pages=max_pages,
+    )
 
 
 def _load_cross_venue_data() -> dict:
@@ -575,6 +551,12 @@ def _etag_matches(if_none_match: str | None, etag: str) -> bool:
     return False
 
 
+from astra_backend.dashboard_payload.cache import (  # noqa: E402
+    PreSerializedJSONResponse as _PreSerializedJSONResponse,
+    get_serialized_all_payload as _get_serialized_all_payload,
+)
+
+
 async def get_all_data(full: bool = False, if_none_match: str | None = None):
     global CACHE_DATA, LAST_CACHE_TIME
     # Return pre-warmed in-memory snapshot immediately (<1ms)
@@ -582,20 +564,17 @@ async def get_all_data(full: bool = False, if_none_match: str | None = None):
         data = await refresh_cache_if_needed(1.5)
     else:
         data = CACHE_DATA
-    payload = data if full else slim_payload(data)
     cache_control = "public, max-age=0, s-maxage=2, stale-while-revalidate=5"
-    resp = JSONResponse(
-        payload,
-        headers={"Cache-Control": cache_control},
-    )
-    etag = f'W/"{hashlib.blake2b(resp.body, digest_size=12).hexdigest()}"'
-    resp.headers["ETag"] = etag
+    body, etag = _get_serialized_all_payload(data, full=full, slim_fn=slim_payload)
     if _etag_matches(if_none_match, etag):
         return Response(
             status_code=304,
             headers={"Cache-Control": cache_control, "ETag": etag},
         )
-    return resp
+    return _PreSerializedJSONResponse(
+        content=body,
+        headers={"Cache-Control": cache_control, "ETag": etag},
+    )
 
 
 async def get_overview():

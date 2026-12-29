@@ -12,6 +12,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
+from astra_backend.agent.store_helpers import (
+    render_session_markdown,
+    row_to_message,
+    row_to_pref,
+    row_to_proposal,
+    row_to_session,
+)
 from astra_backend.config import resolve_db_path
 from astra_backend.file_locks import file_lock
 from astra_backend.sqlite_kit import SchemaMigrationRunner, open_sqlite
@@ -30,8 +37,11 @@ _MESSAGE_COLS = (
     "usage_json, cards_json, followups_json, model_meta_json, created_at"
 )
 _SELECT_MESSAGE_BY_ID = f"SELECT {_MESSAGE_COLS} FROM agent_messages WHERE id = ?"
-_LIST_MESSAGES_SQL = (
+_LIST_MESSAGES_ASC_SQL = (
     f"SELECT {_MESSAGE_COLS} FROM agent_messages WHERE session_id = ? ORDER BY id ASC LIMIT ?"
+)
+_LIST_MESSAGES_DESC_SQL = (
+    f"SELECT {_MESSAGE_COLS} FROM agent_messages WHERE session_id = ? ORDER BY id DESC LIMIT ?"
 )
 
 _PROPOSAL_COLS = (
@@ -119,67 +129,16 @@ class AgentStore:
                 yield conn
 
     def _row_to_session(self, row: sqlite3.Row) -> Dict[str, Any]:
-        return {
-            "id": str(row["id"]),
-            "title": str(row["title"]),
-            "actor": str(row["actor"]),
-            "model_id": str(row["model_id"]),
-            "pinned": bool(row["pinned"]),
-            "summary_text": str(row["summary_text"] or ""),
-            "summary_upto_msg_id": int(row["summary_upto_msg_id"] or 0),
-            "created_at": str(row["created_at"]),
-            "updated_at": str(row["updated_at"]),
-        }
+        return row_to_session(row)
 
     def _row_to_message(self, row: sqlite3.Row) -> Dict[str, Any]:
-        return {
-            "id": int(row["id"]),
-            "session_id": str(row["session_id"]),
-            "role": str(row["role"]),
-            "content": str(row["content"]),
-            "reasoning": str(row["reasoning"]),
-            "tool_calls": _json_loads(row["tool_calls_json"], []),
-            "proposal_ids": _json_loads(row["proposal_ids_json"], []),
-            "usage": _json_loads(row["usage_json"], {}),
-            "cards": _json_loads(row["cards_json"], []),
-            "followups": _json_loads(row["followups_json"], []),
-            "model_meta": _json_loads(row["model_meta_json"], {}),
-            "created_at": str(row["created_at"]),
-        }
+        return row_to_message(row)
 
     def _row_to_proposal(self, row: sqlite3.Row) -> Dict[str, Any]:
-        applied_res = _json_loads(row["applied_result_json"], {})
-        active = row["status"] == "pending" and str(row["resolved_at"]).startswith("applying:")
-        if active:
-            applied_res["needs_reconciliation"] = True
-        return {
-            "id": str(row["id"]),
-            "session_id": str(row["session_id"]),
-            "title": str(row["title"]),
-            "summary": str(row["summary"]),
-            "status": str(row["status"]),
-            "items": _json_loads(row["items_json"], []),
-            "snapshot_hash": str(row["snapshot_hash"]),
-            "pre_state": _json_loads(row["pre_state_json"], {}),
-            "applied_result": applied_res,
-            "rolled_back": bool(isinstance(applied_res, dict) and applied_res.get("rolled_back", False)),
-            "actor": str(row["actor"]),
-            "created_at": str(row["created_at"]),
-            "resolved_at": "" if active else str(row["resolved_at"]),
-            "execution": _json_loads(row["execution_json"], {}),
-        }
+        return row_to_proposal(row)
 
     def _row_to_pref(self, row: sqlite3.Row) -> Dict[str, Any]:
-        return {
-            "id": str(row["id"]),
-            "content": str(row["content"]),
-            "category": str(row["category"] or "general"),
-            "created_by": str(row["created_by"] or "admin"),
-            "updated_by": str(row["updated_by"] or "admin"),
-            "created_at": str(row["created_at"]),
-            "updated_at": str(row["updated_at"]),
-            "active": bool(row["active"]),
-        }
+        return row_to_pref(row)
 
     # --- Sessions ---
 
@@ -305,7 +264,7 @@ class AgentStore:
                 "VALUES (?,?,?,?,0,'',0,?,?)",
                 (new_sid, base_title, actor or str(src["actor"]), str(src["model_id"]), now, now),
             )
-            msg_rows = conn.execute(_LIST_MESSAGES_SQL, (session_id, 500)).fetchall()
+            msg_rows = conn.execute(_LIST_MESSAGES_ASC_SQL, (session_id, 500)).fetchall()
             for r in msg_rows:
                 if upto_message_id is not None and int(r["id"]) >= int(upto_message_id):
                     break
@@ -360,8 +319,8 @@ class AgentStore:
     def list_messages(self, session_id: str, limit: int = 200) -> List[Dict[str, Any]]:
         lim = max(1, min(int(limit), 500))
         with self.connect() as conn:
-            rows = conn.execute(_LIST_MESSAGES_SQL, (session_id, lim)).fetchall()
-        return [self._row_to_message(r) for r in rows]
+            rows = conn.execute(_LIST_MESSAGES_DESC_SQL, (session_id, lim)).fetchall()
+        return [self._row_to_message(r) for r in reversed(rows)]
 
     def truncate_messages_from(self, session_id: str, from_message_id: int) -> Dict[str, Any]:
         """Truncate messages with id >= from_message_id unless protected by applied proposals."""
@@ -481,9 +440,14 @@ class AgentStore:
             row = conn.execute(_SELECT_PROPOSAL_BY_ID, (proposal_id,)).fetchone()
         return self._row_to_proposal(row) if row else None
 
-    def list_proposals(self, session_id: str) -> List[Dict[str, Any]]:
+    def list_proposals(self, session_id: str, limit: int = 200) -> List[Dict[str, Any]]:
+        lim = max(1, min(int(limit), 500))
         with self.connect() as conn:
-            rows = conn.execute(_LIST_PROPOSALS_SQL, (session_id,)).fetchall()
+            rows = conn.execute(
+                f"SELECT {_PROPOSAL_COLS}, rowid AS _rid FROM agent_proposals "
+                "WHERE session_id = ? ORDER BY rowid DESC LIMIT ?",
+                (session_id, lim),
+            ).fetchall()
         rows_sorted = sorted(
             rows,
             key=lambda r: (
@@ -493,9 +457,18 @@ class AgentStore:
         )
         return [self._row_to_proposal(r) for r in rows_sorted]
 
-    def total_pending_proposals(self) -> int:
+    def total_pending_proposals(self, actor: Optional[str] = None) -> int:
         with self.connect() as conn:
-            row = conn.execute("SELECT COUNT(1) AS cnt FROM agent_proposals WHERE status = 'pending'").fetchone()
+            if actor is not None:
+                caller = str(actor or "").strip()
+                row = conn.execute(
+                    "SELECT COUNT(1) AS cnt FROM agent_proposals p "
+                    "JOIN agent_sessions s ON s.id = p.session_id "
+                    "WHERE p.status = 'pending' AND (COALESCE(TRIM(s.actor), '') = '' OR TRIM(s.actor) = ?)",
+                    (caller,),
+                ).fetchone()
+            else:
+                row = conn.execute("SELECT COUNT(1) AS cnt FROM agent_proposals WHERE status = 'pending'").fetchone()
         return int(row["cnt"]) if row else 0
 
     def claim_proposal(
@@ -721,41 +694,4 @@ class AgentStore:
             return None
         messages = self.list_messages(session_id, limit=500)
         proposals = {p["id"]: p for p in self.list_proposals(session_id)}
-        lines = [
-            f"# {session['title']}",
-            "",
-            f"- Session ID: `{session['id']}`",
-            f"- Model: `{session['model_id']}`",
-            f"- Created: {session['created_at']}",
-            f"- Updated: {session['updated_at']}",
-            "",
-            "---",
-            "",
-        ]
-        for msg in messages:
-            role_hdr = "User" if msg["role"] == "user" else "Astra Agent"
-            ts = msg.get("created_at") or ""
-            lines.append(f"## {role_hdr}" + (f" · `{ts}`" if ts else ""))
-            lines.append("")
-            if msg.get("reasoning"):
-                lines.append("<details><summary>Reasoning</summary>")
-                lines.append("")
-                lines.append(msg["reasoning"])
-                lines.append("")
-                lines.append("</details>")
-                lines.append("")
-            tcs = msg.get("tool_calls") or []
-            if tcs:
-                lines.append("**Tool Calls:**")
-                for tc in tcs:
-                    lines.append(f"- `{tc.get('name', 'tool')}` ({tc.get('status', 'ok')}): {tc.get('summary', '')}")
-                lines.append("")
-            if msg.get("content"):
-                lines.append(msg["content"])
-                lines.append("")
-            for pid in msg.get("proposal_ids") or []:
-                prop = proposals.get(str(pid))
-                if prop:
-                    lines.append(f"> **Proposal `{prop['id']}` [{prop['status']}]**: {prop['title']}")
-                    lines.append("")
-        return "\n".join(lines).strip() + "\n"
+        return render_session_markdown(session, messages, proposals)
