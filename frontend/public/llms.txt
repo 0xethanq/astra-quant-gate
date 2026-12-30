@@ -1,15 +1,20 @@
-# AstraQuant v9.2
+# AstraQuant
 
 > Self-hosted AI quantitative trading terminal for Gate perpetual futures.
 
-AstraQuant combines a Vue 3 trading terminal, a FastAPI backend, an Gate V4 execution runtime, and a multi-agent Investment Council. Administrators can edit the 48 saved risk settings in Strategy Config and preview changes proposed by the AI Assistant.
+The trading model or optional council generates portfolio plans. Execution checks prices and account limits before submitting orders. The admin Agent investigates decisions, compares versions and drafts changes for review. Chat cannot directly place trades.
+
+## Self-hosted workflows
+
+- [Agent guide](https://github.com/0xethanq/astra-quant-gate/blob/main/backend/docs/AGENT_GUIDE.md#english-guide) covers diagnostics, permissions and change proposals.
+- [Strategy guide](https://github.com/0xethanq/astra-quant-gate/blob/main/backend/docs/STRATEGY_STARTERS.md#english-guide) covers inactive imports, replay, shadow evaluation and position handoff.
 
 ## Public Pages
 
 - [Gate Trading Dashboard](https://gate.astraquant.top/): USDT perpetual futures charts, positions, and account metrics for the connected environment.
-- [AI Decisions & Factor Matrix (/decisions)](https://gate.astraquant.top/decisions): Multi-agent Investment Council verdicts, Chain-of-Thought trajectories, and quantitative factor radar.
+- [AI Decisions & Factor Matrix (/decisions)](https://gate.astraquant.top/decisions): Cycle summaries, model actions and market factors.
 - [Market Intelligence Feed (/news)](https://gate.astraquant.top/news): Real-time crypto market newsflow, macro catalysts, and AI sentiment impact scores.
-- [Quantitative Strategy Lab (/review)](https://gate.astraquant.top/review): Automated strategy review, multi-horizon replay, slippage/fee attribution, and evolution proposals.
+- [Strategy Review (/review)](https://gate.astraquant.top/review): Closed-trade attribution, evidence coverage and lessons. Historical replay is available in the admin Strategy Center.
 - [Trading Ledger (/ledger)](https://gate.astraquant.top/ledger): Closed trade ledger, PnL attribution, funding/commission breakdown, and daily equity curve.
 - [Setup and User Documentation](https://gate.astraquant.top/docs): Deployment, Gate account setup, strategy configuration, and AI Assistant permissions.
 
@@ -24,5 +29,3 @@ AstraQuant combines a Vue 3 trading terminal, a FastAPI backend, an Gate V4 exec
 - Source Repository: https://github.com/0xethanq/astra-quant-gate
 - AstraQuant 3-Venue Terminal Hub: https://astraquant.top/
 - TradeSkill Official Trading Skills Hub: https://tradeskill.si/
-- AstraQuant v9.2 Illustrated Guide (ZH): https://tradeskill.si/guides/astraquant-247-gate-ai-trading-bot.html
-- AstraQuant v9.2 Illustrated Guide (EN): https://tradeskill.si/en/guides/astraquant-247-gate-ai-trading-bot.html

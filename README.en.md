@@ -17,16 +17,18 @@
 
 ---
 
-## Follow a trade
+## Investigate a missing fill
 
-Start with a contract in the read-only decisions view, then check fills and fees in the ledger. On your own instance, open Strategy Plaza to inspect [VWAP reclaim](backend/docs/STRATEGY_STARTERS.md). AI reviews the 15m setup. A stale quote can block entry even after approval. Imported presets stay inactive.
+Open the read-only Decisions and Ledger pages to compare plans with fills and fees. On your own instance, ask the [admin Agent](backend/docs/AGENT_GUIDE.md#english-guide) in Analyze mode to show the original action, rejection code and order status. Chat cannot place trades directly.
+
+In the [Strategy Center](backend/docs/STRATEGY_STARTERS.md#english-guide), import an inactive suite, clone a candidate and compare replay costs and fills. Check shadow results and position handoff before publishing. Verify the version loaded on the next cycle.
 
 ## Overview
 
 **AstraQuant Gate Edition** is a single-venue, self-hosted trading terminal for **Gate.io V4 USDT-Settled Perpetual Futures** (`BTC_USDT`, `ETH_USDT`, `SOL_USDT`, ...).
 
 - **Gate V4 Signed REST & Market Data**: HMAC-SHA512 request signing (`id_string` safe), `contract_stats` open interest / long-short ratio, and multi-timeframe market factors.
-- **V3 Rule-First Routing & 62 Risk Parameters**: Defaults to rule-first V3 routing (skip LLM when idle + AI risk review) and rule-only `quant_pure`, with an 8-tab Strategy Config (Workbench, Factor Library, Strategy Plaza, Risk & Orders, Model Council, Prompts, Memory & Review, Windows & Jobs), AI Assistant with Diff rollback, and 62 fail-closed risk checks.
+- **Portfolio decisions** — A model or optional council proposes entries and exits. Execution checks price ordering, account limits and quotes before submission.
 - **Trigger SL/TP Protection**: Synthetic OCO lifecycle over Gate `/api/v4/futures/usdt/price_orders` with native amend, post-fill protection placement, and orphan-order cleanup on close.
 - **Single-Venue Credentials**: Uses `API Key + Secret Key` only (no passphrase) targeting `api.gateio.ws` (Live) and `fx-api-testnet.gateio.ws` (Sandbox), plus optional `ASTRA_STRICT_PROMO_MODE=1`.
 
